@@ -1,0 +1,149 @@
+# MuJoCo standalone (NO octos) — moveit_arm_node + dora-moveit2 + MuJoCo.
+#
+# This is the octos dataflow (skill_pack/dataflows/ur5e-mujoco-bridge.yaml) with
+# the ONE octos coupling removed: the `bridge` node (octos_spec_bridge HTTP) is
+# replaced by `arm_driver` (examples/mujoco_arm_driver.py), which injects a
+# scripted SPEC-V1 cmd_request sequence directly. Nothing else changes — the
+# planner / ik_solver / trajectory_executor / planning_scene / gripper_merge /
+# moveit_arm wiring is identical, because none of it is octos-specific.
+#
+# Topology:
+#   arm_driver --cmd_request--> moveit_arm --plan_request/ik_request/...--> MoveGroup nodes
+#                                          --gripper_command--> gripper_merge --\
+#   trajectory_executor --joint_commands--> gripper_merge --control_input--> mujoco_sim
+#   moveit_arm --cmd_response/state/safety/capabilities--> arm_driver + printer
+#
+# PATHS: dora does NOT interpolate ${VARS} in `path:`/`args:`. Like the octos
+# dataflows, treat this committed file as the canonical wiring reference and run
+# from a copy placed inside the dora-moveit2 example dir with the vars resolved
+# (see docs/RUN_MUJOCO_STANDALONE.md). Substitute:
+#   ${DORA_MOVEIT2}     dora-moveit2 checkout
+#   ${SKILL_PACK}       this repo's skill_pack/ (gripper_merge is pure sim glue, not octos)
+#   ${MOVEIT_ARM_REPO}  this repo (moveit-arm-dora-node)
+#   ./venv-python       a venv python launcher on PATH in the run dir
+#
+# Headless: MUJOCO_HEADLESS=1 (no display). IK uses the pure-numpy solver
+# (IK_SOLVER_TYPE=de) so tracikpy is not required. dora CLI + python dora-rs must
+# both be 0.2.x.
+
+nodes:
+  - id: mujoco_sim
+    path: ./venv-python
+    args: ${DORA_MOVEIT2}/dora-mujoco/dora_mujoco/main.py
+    env:
+      MUJOCO_HEADLESS: "1"
+      MODEL_NAME: ${DORA_MOVEIT2}/examples/move_group_demo/models/ur5e.xml
+    inputs:
+      tick: dora/timer/millis/10
+      control_input: gripper_merge/control_input
+    outputs:
+      - joint_positions
+      - joint_velocities
+      - sensor_data
+
+  - id: planning_scene
+    path: ./venv-python
+    args: ${DORA_MOVEIT2}/examples/move_group_demo/nodes/planning_scene.py
+    env:
+      ROBOT_CONFIG_MODULE: "move_group_demo.config.ur5e"
+    inputs:
+      robot_state: mujoco_sim/joint_positions
+      scene_command: moveit_arm/scene_command
+      tick: dora/timer/millis/5000
+    outputs:
+      - scene_update
+      - command_result
+
+  - id: planner
+    path: ./venv-python
+    args: ${DORA_MOVEIT2}/examples/move_group_demo/nodes/planner.py
+    env:
+      ROBOT_CONFIG_MODULE: "move_group_demo.config.ur5e"
+    inputs:
+      plan_request: moveit_arm/plan_request
+      scene_update: planning_scene/scene_update
+    outputs:
+      - trajectory
+      - plan_status
+
+  - id: ik_solver
+    path: ./venv-python
+    args: ${DORA_MOVEIT2}/examples/move_group_demo/nodes/ik_solver.py
+    env:
+      ROBOT_CONFIG_MODULE: "move_group_demo.config.ur5e"
+      IK_SOLVER_TYPE: "de"   # pure-numpy NumericalIKSolver; no tracikpy needed
+    inputs:
+      ik_request: moveit_arm/ik_request
+    outputs:
+      - ik_solution
+      - ik_status
+
+  - id: trajectory_executor
+    path: ./venv-python
+    args: ${DORA_MOVEIT2}/examples/move_group_demo/nodes/trajectory_executor.py
+    env:
+      ROBOT_CONFIG_MODULE: "move_group_demo.config.ur5e"
+    inputs:
+      trajectory: planner/trajectory
+      cartesian_trajectory: moveit_arm/cartesian_trajectory
+      joint_positions: mujoco_sim/joint_positions
+      tick: dora/timer/millis/50
+    outputs:
+      - joint_commands
+      - execution_status
+
+  - id: gripper_merge
+    path: ./venv-python
+    args: ${SKILL_PACK}/sim/gripper_merge.py
+    inputs:
+      joint_commands: trajectory_executor/joint_commands
+      gripper_command: moveit_arm/gripper_command
+    outputs:
+      - control_input
+
+  - id: moveit_arm
+    path: ./venv-python
+    args: -m moveit_arm_node
+    env:
+      ROBOT_ID: ur5e-001
+      ROBOT_CONFIG_MODULE: "move_group_demo.config.ur5e"
+      GRIPPER_DRIVER: mujoco
+      HEARTBEAT_TIMEOUT_MS: "0"     # disabled for sim (no heartbeat client)
+    inputs:
+      cmd_request: arm_driver/cmd_request
+      joint_positions: mujoco_sim/joint_positions
+      plan_status: planner/plan_status
+      trajectory: planner/trajectory
+      execution_status: trajectory_executor/execution_status
+      ik_solution: ik_solver/ik_solution
+      ik_status: ik_solver/ik_status
+      command_result: planning_scene/command_result
+    outputs:
+      - cmd_response
+      - capabilities
+      - state
+      - safety_event
+      - plan_request
+      - ik_request
+      - scene_command
+      - cartesian_trajectory
+      - gripper_command
+
+  - id: arm_driver
+    path: ./venv-python
+    args: ${MOVEIT_ARM_REPO}/examples/mujoco_arm_driver.py
+    env:
+      ROBOT_ID: ur5e-001
+      ARM_HOME_POSE: "home"
+    inputs:
+      capabilities: moveit_arm/capabilities
+      cmd_response: moveit_arm/cmd_response
+    outputs:
+      - cmd_request
+
+  - id: printer
+    path: ./venv-python
+    args: ${MOVEIT_ARM_REPO}/examples/printer.py
+    inputs:
+      state: moveit_arm/state
+      safety_event: moveit_arm/safety_event
