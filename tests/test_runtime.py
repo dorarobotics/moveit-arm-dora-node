@@ -13,7 +13,7 @@ import pytest
 from moveit_arm_node.arm_api import ArmApiClient
 from moveit_arm_node.arm_bridge import DoraMoveitArmBridge
 from moveit_arm_node.declarations import arm_declaration
-from moveit_arm_node.fake_arm_api import FakeArmApi
+from moveit_arm_node.fake_arm_api import READY, FakeArmApi
 from moveit_arm_node.node import MoveItArmNode
 from moveit_arm_node.runtime import MoveItArmRuntime
 from tests.fakes import closed_udp_port
@@ -22,6 +22,9 @@ RID = "arm-001"
 ROBOT_VERBS = ["robot.estop", "robot.get_capabilities", "robot.heartbeat",
                "robot.release_control"]
 STATE_VERBS = ["vendor.dora_moveit.arm.state.describe", "vendor.dora_moveit.arm.state.get"]
+NAMED = "vendor.dora_moveit.arm.motion.move_to_named"
+RELATIVE = "vendor.dora_moveit.arm.motion.move_relative"
+GRIPPER_CLOSE = "vendor.dora_moveit.arm.gripper.close"
 
 
 class FakeDoraNode:
@@ -54,12 +57,16 @@ def arm() -> Iterator[FakeArmApi]:
     fake.stop()
 
 
-def _runtime(addr: str, heartbeat_timeout_ms: int = 1000) -> tuple[MoveItArmRuntime, MoveItArmNode]:
+def _runtime(addr: str, heartbeat_timeout_ms: int = 1000,
+             motion: bool = False) -> tuple[MoveItArmRuntime, MoveItArmNode]:
     bridge = DoraMoveitArmBridge(ArmApiClient(addr, timeout_s=0.5))
     node = MoveItArmNode(robot_id=RID, heartbeat_timeout_ms=heartbeat_timeout_ms,
                          arm_bridge=bridge)
     node.install_common_verbs()
     node.install_state_verbs()
+    if motion:
+        node.install_motion_verbs()
+        node.install_gripper_verbs()
     return MoveItArmRuntime(node), node
 
 
@@ -328,3 +335,148 @@ def test_worker_threads_poll_and_stream_state(arm):
     assert len(workers) == 3 and not any(t.is_alive() for t in workers)
     assert any(r["cmd"] == "status" for r in arm.requests)
     assert fake.by_id("capabilities")[1]["arm"]["instance_id"] == arm.instance_id
+
+
+# ---- motion verbs: the reply is sent when the motion ends ----
+
+
+def _poll_until_answered(rt: MoveItArmRuntime, fake: FakeDoraNode) -> bool:
+    def answered() -> bool:
+        rt.poll_arm_once(fake)
+        return bool(fake.by_id("cmd_response"))
+
+    return _wait_for(answered)
+
+
+def test_move_to_named_reply_waits_for_the_motion_end(arm):
+    rt, _ = _runtime(arm.addr, motion=True)
+    fake = FakeDoraNode()
+    rt.on_event(_cmd_request(NAMED, {"name": "ready"}, request_id="r7"), fake)
+    assert fake.by_id("cmd_response") == []
+    (mid,) = arm.records
+    rt.poll_arm_once(fake)
+    assert fake.by_id("cmd_response") == []  # still moving
+    arm.step(10.0)
+    rt.poll_arm_once(fake)
+    (resp,) = fake.by_id("cmd_response")
+    assert (resp["ok"], resp["code"], resp["request_id"]) == (True, "0", "r7")
+    assert resp["data"]["motion"]["state"] == "SUCCEEDED"
+    assert resp["data"]["motion"]["motion_id"] == mid
+    assert resp["data"]["joint_positions"] == READY
+    rt.poll_arm_once(fake)
+    assert len(fake.by_id("cmd_response")) == 1  # answered once
+
+
+def test_aborted_motion_replies_vendor_error(arm):
+    rt, _ = _runtime(arm.addr, motion=True)
+    arm.fail_next = "ik_no_solution"
+    fake = FakeDoraNode()
+    rt.on_event(_cmd_request(NAMED, {"name": "ready"}), fake)
+    assert fake.by_id("cmd_response") == []
+    rt.poll_arm_once(fake)
+    (resp,) = fake.by_id("cmd_response")
+    assert (resp["ok"], resp["code"]) == (False, "VENDOR_ERROR")
+    assert resp["msg"] == "motion aborted: ik_no_solution"
+    assert resp["request_id"] == "r1"
+
+
+def test_motion_final_at_ack_still_replies(arm):
+    rt, _ = _runtime(arm.addr, motion=True)
+    fake = FakeDoraNode()
+    rt.on_event(_cmd_request(RELATIVE, {"dx": 0.0}, request_id="r1"), fake)
+    (rec,) = arm.records.values()
+    assert (rec["state"], rec["executed"]) == ("SUCCEEDED", False)  # final before any poll
+    assert fake.by_id("cmd_response") == []
+    rt.poll_arm_once(fake)
+    (resp,) = fake.by_id("cmd_response")
+    assert (resp["ok"], resp["request_id"]) == (True, "r1")
+    assert resp["data"]["motion"]["executed"] is False
+    # Final at the ack, and by the next poll no longer the latest arm record: looked up.
+    rt.on_event(_cmd_request(RELATIVE, {"dz": 0.0}, request_id="r2"), fake)
+    assert arm.handle({"cmd": "move_relative", "dz": 0.0, "motion_id": "cli1"})["ok"]
+    rt.poll_arm_once(fake)
+    assert [(r["request_id"], r["ok"]) for r in fake.by_id("cmd_response")] == [
+        ("r1", True), ("r2", True)]
+    assert "motion" in [r["cmd"] for r in arm.requests]
+
+
+def test_poll_between_ack_and_pending_registration_loses_no_reply(arm):
+    rt, node = _runtime(arm.addr, motion=True)
+    fake = FakeDoraNode()
+    dispatch = node.dispatch
+
+    def dispatch_then_poll(verb: str, params: dict[str, Any]) -> dict[str, Any]:
+        out = dispatch(verb, params)
+        rt.poll_arm_once(fake)  # the status worker runs before the reply is recorded as pending
+        return out
+
+    node.dispatch = dispatch_then_poll  # type: ignore[method-assign]
+    rt.on_event(_cmd_request(RELATIVE, {"dx": 0.0}), fake)
+    assert fake.by_id("cmd_response") == []
+    rt.poll_arm_once(fake)
+    (resp,) = fake.by_id("cmd_response")
+    assert (resp["ok"], resp["request_id"]) == (True, "r1")
+
+
+def test_reply_deadline_stops_and_answers_bridge_timeout(arm, monkeypatch):
+    monkeypatch.setenv("MOTION_REPLY_DEADLINE_S", "0.05")
+    rt, node = _runtime(arm.addr, motion=True)
+    fake = FakeDoraNode()
+    rt.on_event(_cmd_request(NAMED, {"name": "ready"}), fake)
+    assert _poll_until_answered(rt, fake)
+    (resp,) = fake.by_id("cmd_response")
+    assert (resp["ok"], resp["code"], resp["request_id"]) == (False, "BRIDGE_TIMEOUT", "r1")
+    assert "stop" in [r["cmd"] for r in arm.requests]
+    (rec,) = arm.records.values()
+    assert (rec["state"], rec["reason"]) == ("CANCELED", "user")
+    assert node._guard.holder is None
+
+
+def test_gripper_close_reply_carries_blocked(arm):
+    rt, _ = _runtime(arm.addr, motion=True)
+    arm.gripper_blocks = True
+    fake = FakeDoraNode()
+    rt.on_event(_cmd_request(GRIPPER_CLOSE, {}), fake)
+    rt.poll_arm_once(fake)
+    assert fake.by_id("cmd_response") == []
+    arm.step(1.0)
+    rt.poll_arm_once(fake)
+    (resp,) = fake.by_id("cmd_response")
+    assert (resp["ok"], resp["code"]) == (True, "0")
+    assert resp["data"]["motion"]["result"] == "blocked"
+
+
+def test_restart_while_a_reply_waits_answers_at_once(arm):
+    rt, _ = _runtime(arm.addr, motion=True)
+    fake = FakeDoraNode()
+    rt.on_event(_cmd_request(NAMED, {"name": "ready"}), fake)
+    rt.poll_arm_once(fake)
+    arm.restart()
+    rt.poll_arm_once(fake)
+    (resp,) = fake.by_id("cmd_response")
+    assert (resp["ok"], resp["code"]) == (False, "VENDOR_ERROR")
+    assert "arm_command restarted" in resp["msg"]
+
+
+def test_refused_motion_answers_at_once(arm):
+    rt, _ = _runtime(arm.addr, motion=True)
+    resp = _call(rt, NAMED, {"name": "nowhere"})
+    assert (resp["ok"], resp["code"]) == (False, "INVALID_PARAMS")
+    assert resp["data"] == {"arm_api_result": "refused", "arm_api_reason": "unknown_name"}
+
+
+def test_status_worker_sends_the_deferred_reply():
+    with FakeArmApi() as live:  # moves on its own
+        rt, _ = _runtime(live.addr, motion=True)
+        fake = FakeDoraNode()
+        rt.start(fake)
+        workers = list(rt._workers)
+        try:
+            rt.on_event(_cmd_request(NAMED, {"name": "ready"}, request_id="w1"), fake)
+            assert _wait_for(lambda: bool(fake.by_id("cmd_response")))
+        finally:
+            rt.stop()
+    assert not any(t.is_alive() for t in workers)
+    (resp,) = fake.by_id("cmd_response")
+    assert (resp["ok"], resp["request_id"]) == (True, "w1")
+    assert resp["data"]["motion"]["state"] == "SUCCEEDED"

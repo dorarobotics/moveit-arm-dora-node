@@ -66,6 +66,14 @@ def test_builds_the_node_without_opening_a_socket(clean_env):
     assert set(node._verbs) == {
         "robot.heartbeat", "robot.estop", "robot.release_control", "robot.get_capabilities",
         "vendor.dora_moveit.arm.state.describe", "vendor.dora_moveit.arm.state.get",
+        "vendor.dora_moveit.arm.motion.move_to_named",
+        "vendor.dora_moveit.arm.motion.move_to_joint_state",
+        "vendor.dora_moveit.arm.motion.move_to_pose",
+        "vendor.dora_moveit.arm.motion.move_relative",
+        "vendor.dora_moveit.arm.motion.stop",
+        "vendor.dora_moveit.arm.gripper.set",
+        "vendor.dora_moveit.arm.gripper.open",
+        "vendor.dora_moveit.arm.gripper.close",
     }
     client = node._bridge._client
     assert (client.addr, client.timeout_s) == ("127.0.0.1:19989", 0.3)

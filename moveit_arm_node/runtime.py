@@ -14,6 +14,11 @@ The only dora input is ``cmd_request``. cmd_request events arrive serially on th
 main thread; three daemon workers publish the ``state`` stream (5 Hz), tick the
 watchdog (10 Hz) and poll arm_api's status (5 Hz), publishing the ``capabilities``
 advert again whenever it changes.
+
+A motion or gripper verb gets no ``cmd_response`` from the event thread: once arm_api
+has acknowledged the motion, the runtime keeps the request as a ``PendingOp`` and the
+status worker sends its response, echoing the request's ``request_id``, when the
+motion has ended (or its reply deadline has passed).
 """
 from __future__ import annotations
 
@@ -21,11 +26,14 @@ import json
 import logging
 import os
 import threading
+import time
+from dataclasses import dataclass
 from typing import Any, Protocol
 
 import pyarrow as pa
 
 from moveit_arm_node._envelope import (
+    CmdRequest,
     InvalidEnvelope,
     build_cmd_response,
     error_response_for_raw,
@@ -45,6 +53,15 @@ OPERATOR_PORT = 9988  # arm_api's default operator port (ARM_API_OPERATOR_PORT o
 
 class DoraNodeLike(Protocol):
     def send_output(self, output_id: str, data: Any) -> None: ...
+
+
+@dataclass
+class PendingOp:
+    """A motion verb whose cmd_response waits for the end of its motion."""
+
+    request: CmdRequest
+    motion_id: str
+    started: float  # time.monotonic() when the reply was deferred
 
 
 def _decode_value(value: Any) -> Any:
@@ -69,6 +86,16 @@ def _decode_value(value: Any) -> Any:
 
 def _emit(dora_node: DoraNodeLike, output_id: str, payload: Any) -> None:
     dora_node.send_output(output_id, pa.array([json.dumps(payload)]))
+
+
+def _response(req: CmdRequest, result: dict[str, Any]) -> dict[str, Any]:
+    return build_cmd_response(
+        req,
+        ok=bool(result.get("ok", False)),
+        code=str(result.get("code", "0")),
+        data=result.get("data"),
+        msg=str(result.get("msg", "")),
+    )
 
 
 def _as_event_dict(event: Any) -> dict[str, Any]:
@@ -100,23 +127,28 @@ class MoveItArmRuntime:
         self._workers: list[threading.Thread] = []
         self._advert: dict[str, Any] | None = None  # the advert last published
         self._advert_lock = threading.Lock()
+        self._pending: dict[str, PendingOp] = {}  # motion_id -> the request waiting for it
+        self._pending_lock = threading.Lock()  # held briefly, by the event thread too
+        self._resolve_lock = threading.Lock()  # one resolver at a time (it does network calls)
 
-    # ---- request handling (pure: dict in, dict out) ----
+    # ---- request handling (dict in, dict out; a motion's response is withheld) ----
 
     def handle_request(self, envelope: dict[str, Any]) -> dict[str, Any] | None:
-        """The cmd_response to one cmd_request envelope (None: no response to publish)."""
+        """The cmd_response to one cmd_request envelope (None: no response to publish now;
+        a motion's response is sent by `poll_arm_once` when the motion has ended)."""
         try:
             req = parse_cmd_request(envelope)
         except InvalidEnvelope as exc:
             return error_response_for_raw(envelope, "INVALID_PARAMS", str(exc))
         result = self._node.dispatch(req.verb, req.params)
-        return build_cmd_response(
-            req,
-            ok=bool(result.get("ok", False)),
-            code=str(result.get("code", "0")),
-            data=result.get("data"),
-            msg=str(result.get("msg", "")),
-        )
+        if result.get("code") == "DEFERRED":
+            # The node keeps the motion until its outcome is asked for, so a motion that is
+            # already final here (or that a poll saw end meanwhile) is still answered.
+            motion_id = str(result["data"]["motion_id"])
+            with self._pending_lock:
+                self._pending[motion_id] = PendingOp(req, motion_id, time.monotonic())
+            return None
+        return _response(req, result)
 
     # ---- dora event loop ----
 
@@ -153,10 +185,28 @@ class MoveItArmRuntime:
             _emit(dora_node, "safety_event", ev)
 
     def poll_arm_once(self, dora_node: DoraNodeLike) -> None:
-        """Poll arm_api's status; publish the advert again when it changed (capabilities
-        read for the first time, arm_api restarted, ...)."""
+        """Poll arm_api's status; answer the motions that ended; publish the advert again
+        when it changed (capabilities read for the first time, arm_api restarted, ...)."""
         self._node.poll_arm()
+        self._resolve_pending(dora_node)
         self._publish_advert(dora_node, always=False)
+
+    def _resolve_pending(self, dora_node: DoraNodeLike) -> None:
+        """Send the cmd_response of every waiting motion that is final, lost, or past the
+        reply deadline (the node then sends stop). Each response is sent once."""
+        with self._resolve_lock:
+            with self._pending_lock:
+                ops = list(self._pending.values())
+            for op in ops:
+                result = self._node.motion_outcome(op.motion_id)
+                if (result is None
+                        and time.monotonic() - op.started > self._node.reply_deadline_s()):
+                    result = self._node.abandon_motion(op.motion_id)
+                if result is None:
+                    continue
+                with self._pending_lock:
+                    del self._pending[op.motion_id]
+                _emit(dora_node, "cmd_response", _response(op.request, result))
 
     def _publish_advert(self, dora_node: DoraNodeLike, *, always: bool) -> None:
         # Built under the lock, so a slower thread can never publish an older advert last.
@@ -254,6 +304,8 @@ def build_node_from_env() -> MoveItArmNode:
     )
     node.install_common_verbs()
     node.install_state_verbs()
+    node.install_motion_verbs()
+    node.install_gripper_verbs()
     logger.info("moveit-arm %s: arm_api 1.0 application port at %s", robot_id, client.addr)
     return node
 
