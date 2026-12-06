@@ -90,9 +90,18 @@ def test_estop_ignores_unknown_params():
     assert b.sent == [("estop", {"reason": "x"})]
     assert (n.is_estopped, n.estop_reason) == (True, "x")
     assert [e["kind"] for e in n.drain_safety_events()] == ["estop"]
-    n2, b2 = _node()
-    assert n2.dispatch("robot.estop", {"extra": 1, "control_source": "c"})["ok"] is True
-    assert b2.sent == [("estop", {"reason": "unspecified"})] and n2.is_estopped is True
+    for params in ({"extra": 1, "control_source": "c"}, {"self": 1}):
+        n2, b2 = _node()
+        assert n2.dispatch("robot.estop", params)["ok"] is True, params
+        assert b2.sent == [("estop", {"reason": "unspecified"})] and n2.is_estopped is True
+
+
+def test_estop_with_an_empty_reason_is_unspecified():
+    n, b = _node()
+    assert n.dispatch("robot.estop", {"reason": ""})["ok"] is True
+    assert b.sent == [("estop", {"reason": "unspecified"})]
+    assert (n.is_estopped, n.estop_reason) == (True, "unspecified")
+    assert n.drain_safety_events()[0]["reason"] == "unspecified"
 
 
 def test_other_verbs_still_refuse_unknown_params():
