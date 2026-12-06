@@ -274,6 +274,36 @@ The tests need neither dora nor dora-moveit. The node's logic runs against a scr
 (`tests/fakes.py`); the client, bridge and runtime run end to end against the toy server on a free loopback
 port.
 
+### Cross-check against the core
+
+`tests/test_core_contract.py` runs the node's bridge and runtime against dora-moveit's real arm_api server
+(`ArmCommandState`, served by the core's own `drain` and `step`) and compares the toy server's shapes with it. It is
+skipped unless dora-moveit is importable, so the normal run and CI skip it. Run it with an interpreter that has
+dora-moveit (a dora-moveit checkout's venv works; install nothing into it):
+
+```bash
+PYTHONPATH=. <dora-moveit venv>/bin/python -m pytest tests/test_core_contract.py -v
+```
+
+### Smoke test against ref_sim
+
+`tests/test_sim_smoke.py` drives the runtime against a running dora-moveit dataflow. It is skipped unless
+`MOVEIT_ARM_SMOKE_API` is set. It starts nothing: render and start the flow yourself, on ports that do not clash with a
+real arm's:
+
+```bash
+dora-moveit-render --package builtin:ref_arm --package builtin:arm_command --workspace <workspace> \
+  --adapter ref_sim --app arm_command --name thin_smoke_ref_sim \
+  --set ARM_API_OPERATOR_PORT=19988 --set ARM_API_APP_PORT=19989
+# start <workspace>/flows/thin_smoke_ref_sim/thin_smoke_ref_sim.gen.yml with dora, then:
+MOVEIT_ARM_SMOKE_API=127.0.0.1:19989 MOVEIT_ARM_SMOKE_OPERATOR=19988 pytest tests/test_sim_smoke.py -v
+```
+
+`MOVEIT_ARM_SMOKE_OPERATOR` lets the test play the person at the robot: it sends a raw `release` datagram to the
+operator port to clear an e-stop (the node never does). Without it, that one test is skipped. Repeat with
+`--adapter ref_fake --name thin_smoke_ref_fake` to run the gripper test, which is skipped on ref_sim. Stop the flow
+when done.
+
 ## License
 
 Apache-2.0 — see LICENSE.

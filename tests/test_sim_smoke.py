@@ -1,0 +1,187 @@
+"""Opt-in smoke test: the node's runtime against a running ref_sim / ref_fake dataflow.
+
+Skipped unless ``MOVEIT_ARM_SMOKE_API`` (host:port of arm_command's application port) is set.
+``MOVEIT_ARM_SMOKE_OPERATOR`` (the operator port) lets the test play the person at the robot
+with a raw ``release`` datagram; the node never sends one. See the README, "Smoke test".
+"""
+from __future__ import annotations
+
+import json
+import os
+import socket
+import time
+from collections.abc import Callable, Iterator
+from typing import Any
+
+import pytest
+
+from moveit_arm_node.arm_api import ArmApiClient
+from moveit_arm_node.arm_bridge import DoraMoveitArmBridge
+from moveit_arm_node.node import MoveItArmNode
+from moveit_arm_node.runtime import MoveItArmRuntime
+from tests.test_runtime import (
+    GRIPPER_CLOSE,
+    NAMED,
+    RELATIVE,
+    RID,
+    FakeDoraNode,
+    _cmd_request,
+)
+
+API = os.environ.get("MOVEIT_ARM_SMOKE_API", "")
+OPERATOR = os.environ.get("MOVEIT_ARM_SMOKE_OPERATOR", "")
+
+pytestmark = pytest.mark.skipif(not API, reason="MOVEIT_ARM_SMOKE_API is not set")
+
+
+def _wait(cond: Callable[[], bool], timeout_s: float, step_s: float = 0.1) -> bool:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if cond():
+            return True
+        time.sleep(step_s)
+    return cond()
+
+
+def _release_at_the_robot() -> dict[str, Any]:
+    """What the person at the robot does: a raw ``release`` to the operator port."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.settimeout(2.0)
+        s.sendto(json.dumps({"cmd": "release", "id": "smoke-release"}).encode(),
+                 ("127.0.0.1", int(OPERATOR)))
+        reply: dict[str, Any] = json.loads(s.recv(65536))
+        return reply
+
+
+def _make(heartbeat_timeout_ms: int = 1000) -> tuple[MoveItArmRuntime, MoveItArmNode]:
+    bridge = DoraMoveitArmBridge(ArmApiClient(API, timeout_s=1.0))
+    node = MoveItArmNode(robot_id=RID, heartbeat_timeout_ms=heartbeat_timeout_ms,
+                         arm_bridge=bridge)
+    node.install_common_verbs()
+    node.install_state_verbs()
+    node.install_motion_verbs()
+    node.install_gripper_verbs()
+    return MoveItArmRuntime(node), node
+
+
+class Rig:
+    def __init__(self, heartbeat_timeout_ms: int = 1000) -> None:
+        self.rt, self.node = _make(heartbeat_timeout_ms)
+        self.out = FakeDoraNode()
+        self._n = 0
+
+    def pump(self) -> None:
+        self.rt.poll_arm_once(self.out)
+        self.rt.tick_watchdog_once(self.out)
+
+    def send(self, verb: str, params: dict[str, Any] | None = None) -> str:
+        self._n += 1
+        rid = f"s{self._n}"
+        self.rt.on_event(_cmd_request(verb, params or {}, request_id=rid), self.out)
+        return rid
+
+    def reply(self, rid: str) -> dict[str, Any] | None:
+        for r in self.out.by_id("cmd_response"):
+            if r["request_id"] == rid:
+                return r  # type: ignore[no-any-return]
+        return None
+
+    def call(self, verb: str, params: dict[str, Any] | None = None, timeout_s: float = 40.0,
+             heartbeats: bool = True) -> dict[str, Any]:
+        """Send a request and pump until it is answered (the deadman is fed meanwhile)."""
+        rid = self.send(verb, params)
+        last = 0.0
+
+        def answered() -> bool:
+            nonlocal last
+            if heartbeats and time.monotonic() - last > 0.1:
+                self.rt.on_event(_cmd_request("robot.heartbeat", {}, request_id="hb"), self.out)
+                last = time.monotonic()
+            self.pump()
+            return self.reply(rid) is not None
+
+        assert _wait(answered, timeout_s, 0.05), f"{verb} was not answered in {timeout_s:g} s"
+        reply = self.reply(rid)
+        assert reply is not None
+        return reply
+
+    def connect(self, timeout_s: float = 120.0) -> None:
+        assert _wait(lambda: (self.pump(), self.node._view().connected)[1], timeout_s, 0.5), (
+            f"no arm_api on {API} within {timeout_s:g} s: is the flow running?")
+
+
+@pytest.fixture
+def rig() -> Iterator[Rig]:
+    r = Rig()
+    r.connect()
+    yield r
+
+
+def _gate_latched(r: Rig) -> bool:
+    r.pump()
+    return (r.node._view().part("gate") or {}).get("latched") is True
+
+
+def test_connects_and_advertises(rig: Rig) -> None:
+    caps = rig.node._view().capabilities
+    assert caps is not None and caps["robot"] == "ref_arm"
+    assert rig.node._view().connected
+
+
+def test_named_move_succeeds(rig: Rig) -> None:
+    caps = rig.node._view().capabilities
+    assert caps is not None
+    names = caps["chains"][0]["named_poses"]
+    farthest, best = names[0], -1.0
+    for name in names:  # dry runs: the plan says how far each pose is from here
+        resp = rig.call(NAMED, {"name": name, "dry_run": True}, 20.0)
+        assert resp["ok"] is True, resp
+        change = float(resp["data"]["motion"]["plan"]["max_joint_change_rad"])
+        if change > best:
+            farthest, best = name, change
+    resp = rig.call(NAMED, {"name": farthest}, 40.0)
+    assert resp["ok"] is True, resp
+    assert resp["data"]["motion"]["state"] == "SUCCEEDED"
+    assert resp["data"]["motion"]["executed"] is True
+
+
+def test_dry_run_relative_does_not_move(rig: Rig) -> None:
+    resp = rig.call(RELATIVE, {"dz": 0.02, "dry_run": True}, 20.0)
+    assert resp["ok"] is True, resp
+    assert resp["data"]["motion"]["executed"] is False
+
+
+def test_deadman_stops_a_move() -> None:
+    r = Rig(heartbeat_timeout_ms=300)
+    r.connect()
+    names = (r.node._view().capabilities or {})["chains"][0]["named_poses"]
+    rid = r.send(NAMED, {"name": names[-1], "control_source": "smoke"})
+    assert _wait(lambda: (r.pump(), r.reply(rid) is not None)[1], 40.0, 0.05)
+    resp = r.reply(rid)
+    assert resp is not None
+    if resp["ok"]:
+        pytest.skip("the move finished before the deadman could fire (already at that pose)")
+    assert resp["data"]["motion"]["state"] == "CANCELED"
+    assert "heartbeat_timeout" in resp["msg"]
+
+
+@pytest.mark.skipif(not OPERATOR, reason="MOVEIT_ARM_SMOKE_OPERATOR is not set")
+def test_estop_then_operator_release(rig: Rig) -> None:
+    assert rig.call("robot.estop", {"reason": "smoke"})["ok"] is True
+    assert _wait(lambda: _gate_latched(rig), 10.0)
+    assert _release_at_the_robot().get("ok") is True
+    assert _wait(lambda: not _gate_latched(rig) and (rig.node._view().part("gate") or {}).get(
+        "latched") is False, 10.0)
+    out = FakeDoraNode()
+    rig.rt.publish_state_once(out)
+    assert out.by_id("state")[-1]["estopped"] is True  # the node stays latched until restart
+
+
+def test_gripper_on_ref_fake(rig: Rig) -> None:
+    caps = rig.node._view().capabilities
+    assert caps is not None
+    if "gripper" not in caps["resources"]:
+        pytest.skip("this arm has no gripper (ref_sim); run against ref_fake")
+    resp = rig.call(GRIPPER_CLOSE, {}, 20.0)
+    assert resp["ok"] is True, resp
+    assert resp["data"]["motion"]["state"] == "SUCCEEDED"
