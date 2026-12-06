@@ -172,6 +172,7 @@ def test_operator_port_is_refused_and_nothing_more_is_sent(fake):
     b = _bridge(fake)
     b.poll()
     assert b.view().error and not b.view().connected
+    assert b.view().capabilities is None
     r = b.move("move_named", name="home")
     assert (r.ok, r.result) == (False, REFUSED_PORT)
     assert b.stop().result == REFUSED_PORT and b.estop("x").result == REFUSED_PORT
@@ -213,6 +214,22 @@ def test_role_failure_is_permanent_even_if_the_server_is_fixed(fake):
     fake.app_port_off = False
     b.poll()
     assert b.view().error and _cmds(fake) == ["capabilities"]
+
+
+def test_a_restart_that_fails_the_port_check_drops_the_capabilities(fake):
+    b = _bridge(fake)
+    b.poll()
+    assert b.view().capabilities is not None
+    fake.operator_port = fake.port  # the restarted app reports this port as its operator port
+    fake.restart()
+    b.poll()
+    v = b.view()
+    assert v.capabilities is None
+    assert "operator port" in (v.error or "") and not v.connected
+    assert b.move("move_named", name="home").result == REFUSED_PORT
+    assert b.estop("x").result == REFUSED_PORT
+    b.poll()
+    assert _cmds(fake) == ["capabilities", "status", "status", "capabilities"]
 
 
 def test_move_reads_capabilities_on_demand_and_sends_a_motion_id(fake):

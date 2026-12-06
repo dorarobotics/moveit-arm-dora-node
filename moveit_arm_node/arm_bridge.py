@@ -4,7 +4,7 @@ Verb handlers call the bridge and get arm_api's answer back as an :class:`ArmRep
 runtime polls ``status`` into the bridge (5 Hz) and the verbs read the latest :class:`ArmView`.
 The bridge reads ``capabilities`` once per ``instance_id`` and checks that the port it talks to
 is the application port of an arm_api 1.x server. If that check fails the bridge goes silent
-until the node restarts: it keeps its error and sends nothing more.
+until the node restarts: it keeps its error, drops the capabilities and sends nothing more.
 """
 from __future__ import annotations
 
@@ -170,6 +170,7 @@ class DoraMoveitArmBridge:
             if failure is not None:
                 self._refusal = failure
                 self._error = failure[1]
+                self._caps = None  # never offer what the silent bridge will refuse
                 logger.error("arm_api on %s refused: %s", self._client.addr, failure[1])
             else:
                 self._caps = caps

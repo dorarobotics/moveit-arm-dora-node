@@ -137,6 +137,22 @@ def test_advert_reemitted_on_instance_change(arm):
     assert adverts[1]["arm"]["instance_id"] == arm.instance_id != first["arm"]["instance_id"]
 
 
+def test_advert_falls_back_to_minimal_when_a_restart_fails_the_port_check(arm):
+    rt, _ = _runtime(arm.addr)
+    fake = FakeDoraNode()
+    rt.poll_arm_once(fake)
+    arm.operator_port = arm.port  # the restarted app reports this port as its operator port
+    arm.restart()
+    rt.poll_arm_once(fake)
+    adverts = fake.by_id("capabilities")
+    assert len(adverts) == 2 and adverts[0]["arm"] is not None
+    assert adverts[1]["arm"] is None and adverts[1]["model"] == "arm"
+    assert _verbs(adverts[1]) == ROBOT_VERBS  # the registered node-local and safety verbs
+    resp = _call(rt, "vendor.dora_moveit.arm.state.describe")
+    assert (resp["ok"], resp["code"]) == (False, "VENDOR_ERROR")
+    assert "no capabilities" in resp["msg"] and "operator port" in resp["msg"]
+
+
 def test_on_event_dispatches_and_echoes_request_id(arm):
     rt, _ = _runtime(arm.addr)
     resp = _call(rt, "robot.heartbeat")
