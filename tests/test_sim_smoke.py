@@ -182,10 +182,15 @@ def test_named_move_succeeds(rig: Rig) -> None:
     assert resp["data"]["motion"]["executed"] is True
 
 
+# The test pins its start pose: the reference arm has 4 joints and a relative move holds the tool
+# orientation, so a small straight move plans only from some poses and in some directions.
 def test_dry_run_relative_does_not_move(rig: Rig) -> None:
-    resp = rig.call(RELATIVE, {"dz": 0.02, "dry_run": True}, 20.0)
+    moved = rig.call(NAMED, {"name": "home"}, 40.0)
+    assert moved["ok"] is True, moved
+    resp = rig.call(RELATIVE, {"dz": -0.02, "dry_run": True}, 20.0)
     assert resp["ok"] is True, resp
     assert resp["data"]["motion"]["executed"] is False
+    assert resp["data"]["motion"]["state"] == "SUCCEEDED"
 
 
 def test_deadman_stops_a_move() -> None:
