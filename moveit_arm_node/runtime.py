@@ -19,6 +19,10 @@ A motion or gripper verb gets no ``cmd_response`` from the event thread: once ar
 has acknowledged the motion, the runtime keeps the request as a ``PendingOp`` and the
 status worker sends its response, echoing the request's ``request_id``, when the
 motion has ended (or its reply deadline has passed).
+
+When the node stops (dora's STOP, Ctrl-C, an error that ends the loop), the runtime sends a stop
+naming each unfinished motion of the node and answers the replies still waiting
+(``VENDOR_ERROR`` "node stopping") before it joins the workers.
 """
 from __future__ import annotations
 
@@ -125,6 +129,7 @@ class MoveItArmRuntime:
     def __init__(self, node: MoveItArmNode) -> None:
         self._node = node
         self._started = False
+        self._dora_node: DoraNodeLike | None = None  # the node given to start()
         self._stop_event = threading.Event()
         self._workers: list[threading.Thread] = []
         self._advert: dict[str, Any] | None = None  # the advert last published
@@ -262,6 +267,7 @@ class MoveItArmRuntime:
     def start(self, dora_node: DoraNodeLike) -> None:
         if self._started:
             return
+        self._dora_node = dora_node
         self._publish_advert(dora_node, always=True)
         self._stop_event.clear()
         self._workers = [
@@ -283,11 +289,37 @@ class MoveItArmRuntime:
         self._started = True
 
     def stop(self) -> None:
+        """Stop the runtime without leaving a motion unwatched: the node's unfinished motions are
+        stopped (best effort) and the replies still waiting are answered ``VENDOR_ERROR`` "node
+        stopping" before the workers are joined. Never raises."""
         self._stop_event.set()
+        try:
+            self._node.stop_unfinished()
+        except Exception:
+            logger.exception("stopping the unfinished motions failed")
+        self._answer_pending("node stopping")
         for t in self._workers:
             t.join(timeout=2.0)
         self._workers = []
         self._started = False
+
+    def _answer_pending(self, msg: str) -> None:
+        """Answer every reply still waiting with ``VENDOR_ERROR`` ``msg``, through the dora node
+        given to start(), if it can still send."""
+        dora_node = self._dora_node
+        if dora_node is None:
+            return
+        with self._resolve_lock:  # after any resolver: each reply is sent once
+            with self._pending_lock:
+                ops, self._pending = list(self._pending.values()), {}
+            for op in ops:
+                result = {"ok": False, "code": "VENDOR_ERROR", "msg": msg,
+                          "data": {"motion_id": op.motion_id}}
+                try:
+                    _emit(dora_node, "cmd_response", _response(op.request, result))
+                except Exception:
+                    logger.exception("could not answer %s (motion %s): %s",
+                                     op.request.request_id, op.motion_id, msg)
 
     def _state_loop(self, dora_node: DoraNodeLike) -> None:
         while not self._stop_event.wait(STATE_PERIOD_S):
@@ -360,5 +392,6 @@ def main() -> int:
             if not runtime.on_event(event, dora_node):
                 break
     finally:
-        runtime.stop()
+        # On dora's STOP, Ctrl-C or an error alike: no motion of the node may run on unwatched.
+        runtime.stop()  # stops the unfinished motions, then joins the workers
     return 0

@@ -402,3 +402,47 @@ def test_release_is_never_sent():
     assert "release" not in sent
     assert set(sent) == {"move_named", "move_joints", "move_pose", "move_relative", "gripper",
                          "gripper_open", "gripper_close", "stop", "estop"}
+
+
+# ---- the node stopping ----
+
+
+def test_stop_unfinished_names_each_unfinished_motion_until_one_acts():
+    n, b = _node()
+    assert n.stop_unfinished() == [] and b.sent == []  # nothing unfinished: nothing sent
+    mid = _start(n, NAMED, {"name": "ready", "control_source": "a"})
+    gid = _start(n, GRIPPER_CLOSE, {"control_source": "a"})
+    b.sent.clear()
+    replies = [ArmReply(ok=False, result="not_active", reason="no active motion has this id"),
+               ArmReply(ok=True, result="ok")]
+    stop = b.stop
+    held: list[bool] = []
+
+    def scripted_stop(**fields: Any) -> ArmReply:
+        held.append(n._motions_lock._is_owned())  # type: ignore[attr-defined]
+        stop(**fields)
+        return replies.pop(0)
+
+    b.stop = scripted_stop  # type: ignore[method-assign]
+    assert n.stop_unfinished() == [mid, gid]
+    assert b.sent == [("stop", {"motion_id": mid}), ("stop", {"motion_id": gid})]
+    assert held == [False, False]  # outside the node lock
+    b.stop = stop  # type: ignore[method-assign]
+    b.sent.clear()
+    n.stop_unfinished()  # a stop that acts holds the arm and the gripper: one is enough
+    assert b.sent == [("stop", {"motion_id": mid})]
+
+
+def test_stop_unfinished_survives_a_failing_stop():
+    n, b = _node()
+    mid = _start(n, NAMED, {"name": "ready", "control_source": "a"})
+    gid = _start(n, GRIPPER_CLOSE, {"control_source": "a"})
+    calls: list[str | None] = []
+
+    def failing_stop(*, motion_id: str | None = None) -> ArmReply:
+        calls.append(motion_id)
+        raise RuntimeError("socket gone")
+
+    b.stop = failing_stop  # type: ignore[method-assign]
+    assert n.stop_unfinished() == [mid, gid]
+    assert calls == [mid, gid]

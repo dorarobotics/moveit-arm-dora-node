@@ -710,3 +710,91 @@ def test_one_op_whose_outcome_raises_does_not_hold_up_the_others(arm, monkeypatc
     assert sorted(replies) == ["arm", "grip"]
     assert (replies["arm"]["ok"], replies["arm"]["code"]) == (False, "BRIDGE_TIMEOUT")
     assert node._motions == {} and rt._pending == {}
+
+
+# ---- the node stopping: its unfinished motions are stopped ----
+
+
+def test_runtime_stop_stops_the_unfinished_motion_and_answers_its_request(arm):
+    rt, _ = _runtime(arm.addr, motion=True)
+    fake = FakeDoraNode()
+    rt.start(fake)
+    try:
+        rt.on_event(_cmd_request(NAMED, {"name": "ready"}, request_id="p1"), fake)
+        (mid,) = arm.records
+        assert arm.records[mid]["state"] == "ACTIVE"
+    finally:
+        rt.stop()
+    assert (arm.records[mid]["state"], arm.records[mid]["reason"]) == ("CANCELED", "user")
+    assert ("stop", mid) in [(r["cmd"], r.get("motion_id")) for r in arm.requests]
+    (resp,) = [r for r in fake.by_id("cmd_response") if r["request_id"] == "p1"]
+    assert (resp["ok"], resp["code"]) == (False, "VENDOR_ERROR")
+    # the status worker may have seen the stop's result first; either way, one reply
+    assert resp["msg"] in ("node stopping", "motion canceled: user")
+    assert rt._pending == {}
+
+
+def test_runtime_stop_with_nothing_unfinished_sends_nothing(arm):
+    rt, _ = _runtime(arm.addr, motion=True)
+    rt.stop()
+    assert arm.requests == []
+
+
+class _DoraNodeStub(FakeDoraNode):
+    """What ``dora.Node()`` gives main(): the events to iterate, then the end of the stream (or
+    an error). ``closed``: send_output fails from dora's STOP on."""
+
+    def __init__(self, events: list[Any], error: BaseException | None = None,
+                 closed: bool = False) -> None:
+        super().__init__()
+        self._events, self._error, self._close_on_stop = events, error, closed
+        self.closed = False
+
+    def __iter__(self) -> Iterator[Any]:
+        for event in self._events:
+            if event.get("type") == "STOP":
+                self.closed = self._close_on_stop
+            yield event
+        if self._error is not None:
+            raise self._error
+
+    def send_output(self, output_id: str, data: Any) -> None:
+        if self.closed:
+            raise RuntimeError("the dataflow has stopped")
+        super().send_output(output_id, data)
+
+
+def _run_main(monkeypatch: pytest.MonkeyPatch, arm: FakeArmApi, stub: _DoraNodeStub) -> None:
+    import sys
+    import types
+
+    from moveit_arm_node import runtime as runtime_module
+
+    dora = types.ModuleType("dora")
+    dora.Node = lambda: stub  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "dora", dora)
+    monkeypatch.setenv("ROBOT_ID", RID)
+    monkeypatch.setenv("DORA_MOVEIT_ARM_API", arm.addr)
+    for name in ("ARM_API_OPERATOR_PORT", "DORA_MOVEIT_ARM_API_TIMEOUT_S", "HEARTBEAT_TIMEOUT_MS"):
+        monkeypatch.delenv(name, raising=False)
+    assert runtime_module.main() == 0
+
+
+@pytest.mark.parametrize("closed", [False, True])
+def test_main_stops_the_unfinished_motion_on_dora_stop(arm, monkeypatch, closed):
+    stub = _DoraNodeStub([_cmd_request(NAMED, {"name": "ready"}, request_id="m1"),
+                          {"type": "STOP"}], closed=closed)
+    _run_main(monkeypatch, arm, stub)
+    (mid,) = arm.records
+    assert (arm.records[mid]["state"], arm.records[mid]["reason"]) == ("CANCELED", "user")
+    replies = [r for r in stub.by_id("cmd_response") if r["request_id"] == "m1"]
+    assert len(replies) == (0 if closed else 1)  # a reply that cannot be sent does not matter
+
+
+def test_main_stops_the_unfinished_motion_when_an_error_ends_the_loop(arm, monkeypatch):
+    stub = _DoraNodeStub([_cmd_request(NAMED, {"name": "ready"}, request_id="m1")],
+                         error=RuntimeError("event stream broken"))
+    with pytest.raises(RuntimeError, match="event stream broken"):
+        _run_main(monkeypatch, arm, stub)
+    (mid,) = arm.records
+    assert (arm.records[mid]["state"], arm.records[mid]["reason"]) == ("CANCELED", "user")

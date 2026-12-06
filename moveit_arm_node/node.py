@@ -628,6 +628,30 @@ class MoveItArmNode:
             data["stop"] = stop.result
         return {"ok": False, "code": "BRIDGE_TIMEOUT", "msg": msg, "data": data}
 
+    def stop_unfinished(self) -> list[str]:
+        """Best effort, when the node stops: a stop naming each unfinished motion of the node, so
+        that none runs on unwatched. Returns their motion ids.
+
+        A stop naming a motion acts only while that motion is active, and then holds the arm and
+        the gripper; one that has ended answers ``not_active`` and the next one is tried."""
+        with self._motions_lock:
+            ids = [m.motion_id for r in ("arm", "gripper")
+                   if (m := self._motions.get(r)) is not None]
+        if self._bridge is None:
+            return ids
+        for motion_id in ids:  # outside the lock: a round trip, and its one resend
+            try:
+                stop = self._bridge.stop(motion_id=motion_id)
+            except Exception:
+                logger.exception("node stopping: the stop for %s failed", motion_id)
+                continue
+            level = logging.INFO if stop.result in ("ok", "not_active") else logging.WARNING
+            logger.log(level, "node stopping: stop for %s: %s %s",
+                       motion_id, stop.result, stop.reason)
+            if stop.result != "not_active":
+                break
+        return ids
+
     def reply_deadline_s(self) -> float:
         """How long a motion's reply may wait: MOTION_REPLY_DEADLINE_S, else arm_api's
         ``limits.motion_timeout_s`` plus 5 s, else 35 s."""

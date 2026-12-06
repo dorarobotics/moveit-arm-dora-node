@@ -199,6 +199,10 @@ with that `arm_api_result`, and `state.arm_api.error` says why.
   refuses to send one. A latch at the robot is released by a person there, through the operator port
   (`dora-moveit-arm --operator release`); with an external gate, the arm's own controller releases it. The
   arm does not resume an earlier motion.
+- **When the node stops** (dora's `STOP`, Ctrl-C, or an error that ends its loop), it sends a `stop`
+  naming each of its unfinished motions, so that none runs on unwatched, and answers the motion verbs still
+  waiting `VENDOR_ERROR` "node stopping" while dora still takes its outputs. If the process is killed
+  outright, nothing is sent: the motion runs to its end or to arm_api's motion timeout.
 - **`robot.release_control`** by the holder first sends a `stop` naming the holder's unfinished motion, if
   there is one, so that no motion runs on unwatched; then it frees the slot and disarms the deadman. A call
   by anyone else changes nothing.
