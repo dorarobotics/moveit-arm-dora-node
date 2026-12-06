@@ -35,7 +35,8 @@ def test_adapter_returns_invalid_envelope_on_missing_verb():
 
 def test_adapter_unknown_verb_is_invalid_params():
     adapter = _adapter()
-    for verb in ("vendor.dora_moveit.arm.nope", "vendor.moveit.arm.move_to_named"):
+    # the four-part names of 0.1.0 have no aliases: only vendor.dora_moveit.arm.<group>.<name>
+    for verb in ("vendor.dora_moveit.arm.nope", "vendor.dora_moveit.arm.move_to_named"):
         resp = adapter.send({"verb": verb, "params": {}, "request_id": "y"})
         assert resp is not None
         assert resp["ok"] is False

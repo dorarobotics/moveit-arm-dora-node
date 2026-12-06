@@ -1,4 +1,4 @@
-"""Mode C — drive the arm without dora-rs (Python script use)."""
+"""Mode C — typed Python types for the arm's state and config (no dora required)."""
 from __future__ import annotations
 
 from moveit_arm_node.client.moveit_client import ArmConfig, MoveItArmClient

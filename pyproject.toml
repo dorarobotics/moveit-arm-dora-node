@@ -4,21 +4,20 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "moveit-arm-dora-node"
-version = "0.1.0"
-description = "SPEC-VENDOR-NODE-V1 dora node wrapping dora-moveit2 (arm + Robotiq gripper)"
+version = "0.2.0"
+description = "SPEC-VENDOR-NODE-V1 dora node: a thin client of dora-moveit's arm command interface arm_api 1.0"
 requires-python = ">=3.10"
 dependencies = [
-  "dora-rs>=0.2.1,<0.3",
+  # Only Node() and its event stream are used (dict events and dora-rs 1.x events alike),
+  # so any dora-rs from 0.2.1 on works; the octos dataflow runs 1.0.1. dora-moveit runs in
+  # its own dataflow with its own dora version; the node reaches it over loopback UDP and
+  # needs no dora-moveit install.
+  "dora-rs>=0.2.1",
   "pyarrow>=14",
-  "httpx>=0.25",
 ]
 
 [project.optional-dependencies]
-# Runtime planning backend. Required to actually drive an arm (RealMoveItBridge),
-# but NOT for unit tests (which use FakeMoveItBridge) or Mode C type imports — so
-# it lives in an extra to keep the base install and CI light.
-runtime = ["dora-moveit @ git+https://github.com/bobdingAI/dora-moveit2@master"]
-dev = ["pytest>=8", "ruff>=0.4", "mypy>=1.10"]
+dev = ["pytest>=8", "ruff>=0.4", "mypy>=1.10", "pyyaml>=6"]
 
 [tool.setuptools.packages.find]
 where = ["."]
@@ -33,11 +32,15 @@ addopts = "-ra"
 line-length = 100
 target-version = "py310"
 
+[tool.ruff.lint.per-file-ignores]
+# Kept byte-identical to the same file in the other SPEC-V1 nodes.
+"moveit_arm_node/_watchdog.py" = ["UP035"]
+
 [tool.mypy]
 strict = true
 python_version = "3.10"
 files = ["moveit_arm_node"]
 
 [[tool.mypy.overrides]]
-module = ["dora", "pyarrow", "dora_moveit.*", "dora_moveit2"]
+module = ["dora", "pyarrow"]
 ignore_missing_imports = true
