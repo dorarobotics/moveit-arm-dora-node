@@ -141,6 +141,9 @@ class MoveItArmRuntime:
         self._pending: dict[str, PendingOp] = {}  # motion_id -> the request waiting for it
         self._pending_lock = threading.Lock()  # held briefly, by the event thread too
         self._resolve_lock = threading.Lock()  # one resolver at a time (it does network calls)
+        # Two workers send safety events: each drains and sends under this lock, so that the
+        # events go out in `seq` order.
+        self._safety_lock = threading.Lock()
 
     # ---- request handling (dict in, dict out; a motion's response is withheld) ----
 
@@ -203,14 +206,17 @@ class MoveItArmRuntime:
 
     def publish_state_once(self, dora_node: DoraNodeLike) -> None:
         _emit(dora_node, "state", self._node.state_snapshot())
-        for ev in self._node.drain_safety_events():
-            _emit(dora_node, "safety_event", ev)
+        self._emit_safety_events(dora_node)
 
     def tick_watchdog_once(self, dora_node: DoraNodeLike) -> None:
         # A fired deadman queues a safety event; relay it promptly.
         self._node.tick_watchdog()
-        for ev in self._node.drain_safety_events():
-            _emit(dora_node, "safety_event", ev)
+        self._emit_safety_events(dora_node)
+
+    def _emit_safety_events(self, dora_node: DoraNodeLike) -> None:
+        with self._safety_lock:
+            for ev in self._node.drain_safety_events():
+                _emit(dora_node, "safety_event", ev)
 
     def poll_arm_once(self, dora_node: DoraNodeLike) -> None:
         """Poll arm_api's status; answer the motions that ended; publish the advert again

@@ -354,9 +354,11 @@ class MoveItArmNode:
     def _on_heartbeat_timeout(self, _t: float) -> None:
         # Heartbeats lapsed while a motion was unfinished (watchdog worker thread). Not an
         # e-stop: latch the node and bring the arm and the gripper to rest with a stop.
-        logger.warning("heartbeat timeout on %s: latching the node and sending stop",
-                       self.robot_id)
         with self._motions_lock:
+            if self.is_estopped:  # latched already (an estop, or a tick that raced its disarm):
+                return  # its reason stands, and the arm has had its stop or estop
+            logger.warning("heartbeat timeout on %s: latching the node and sending stop",
+                           self.robot_id)
             self._latch("heartbeat_timeout")
             for motion in self._motions.values():  # marked before the stop can end them
                 motion.deadman = True
@@ -397,25 +399,33 @@ class MoveItArmNode:
 
     def _verb_release_control(self, *, control_source: str = "") -> dict[str, Any]:
         # Only the holder releases; anyone else's call changes nothing, and the holder stays
-        # watched. No motion of the holder may run on unwatched: a stop naming it is sent first.
+        # watched. No motion of the holder may run on unwatched: a stop naming it is sent first,
+        # and the deadman stays armed unless arm_api took that stop (ok) or the motion had
+        # ended (not_active).
         with self._motions_lock:
             if self._guard.holder != control_source:
                 return {"ok": True, "code": "0"}
             mine = [m.motion_id for r in ("arm", "gripper")
                     if (m := self._motions.get(r)) is not None and m.holder == control_source]
+        stopped = True  # nothing to stop
         for motion_id in mine:  # outside the lock: a round trip, and its one resend
             assert self._bridge is not None
             # It acts only while that motion is active (and then holds the arm and the
             # gripper); one that has ended answers not_active and nothing is stopped.
             stop = self._bridge.stop(motion_id=motion_id)
-            level = logging.INFO if stop.result in ("ok", "not_active") else logging.WARNING
+            stopped = stop.result in ("ok", "not_active")
+            level = logging.INFO if stopped else logging.WARNING
             logger.log(level, "release_control by %r: stop for %s: %s %s",
                        control_source, motion_id, stop.result, stop.reason)
             if stop.result != "not_active":
                 break
         with self._motions_lock:
             self._guard.release(control_source)
-            self._watchdog.disarm()
+            if stopped:
+                self._watchdog.disarm()
+            else:
+                logger.warning("release_control by %r: the stop was not taken; the deadman "
+                               "stays armed while the motion is unfinished", control_source)
         return {"ok": True, "code": "0"}
 
     def capabilities_advert(self) -> dict[str, Any]:
@@ -516,11 +526,12 @@ class MoveItArmNode:
             sending = True
             reply = self._bridge.move(cmd, motion_id=motion.motion_id, **params)
             if not reply.ok:
-                if reply.result == UNREACHABLE:
+                if reply.result == UNREACHABLE and reply.sent:
                     # Neither the command nor its resend was answered, yet arm_command may have
                     # taken it (ARM_API.md "Duplicate ids"). A stop naming it acts only while it
                     # is active (and then holds the arm and the gripper); sent after the command,
-                    # it also ends one that arm_command accepts late.
+                    # it also ends one that arm_command accepts late. A command that never went
+                    # out (no capabilities could be read first) needs no stop.
                     stop = self._bridge.stop(motion_id=motion.motion_id)
                     logger.warning("%s %s got no acknowledgement; stop for it: %s %s",
                                    cmd, motion.motion_id, stop.result, stop.reason)

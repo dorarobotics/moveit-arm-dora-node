@@ -798,3 +798,31 @@ def test_main_stops_the_unfinished_motion_when_an_error_ends_the_loop(arm, monke
         _run_main(monkeypatch, arm, stub)
     (mid,) = arm.records
     assert (arm.records[mid]["state"], arm.records[mid]["reason"]) == ("CANCELED", "user")
+
+
+def test_safety_events_from_two_workers_go_out_in_seq_order(arm):
+    rt, node = _runtime(arm.addr)
+    emitting, go_on = threading.Event(), threading.Event()
+
+    class SlowDoraNode(FakeDoraNode):
+        def send_output(self, output_id: str, data: Any) -> None:
+            if output_id == "safety_event" and not emitting.is_set():
+                emitting.set()
+                go_on.wait(2.0)  # the state worker is still sending what it drained
+            super().send_output(output_id, data)
+
+    out = SlowDoraNode()
+    for reason in ("a", "b"):
+        node._queue_safety_event({"kind": "estop", "robot_id": RID, "reason": reason})
+    state_worker = threading.Thread(target=rt.publish_state_once, args=(out,))
+    state_worker.start()
+    assert emitting.wait(2.0)
+    node._queue_safety_event({"kind": "estop", "robot_id": RID, "reason": "c"})
+    watchdog_worker = threading.Thread(target=rt.tick_watchdog_once, args=(out,))
+    watchdog_worker.start()
+    time.sleep(0.05)  # time for the watchdog worker to send its event, were it not held back
+    go_on.set()
+    state_worker.join(2.0)
+    watchdog_worker.join(2.0)
+    assert [(e["seq"], e["reason"]) for e in out.by_id("safety_event")] == [
+        (1, "a"), (2, "b"), (3, "c")]

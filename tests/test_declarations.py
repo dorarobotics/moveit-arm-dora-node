@@ -119,3 +119,11 @@ def test_advert_before_capabilities():
     adv = capabilities_advert("arm1", 500, None, set(NODE_LOCAL_VERBS) | set(SAFETY_VERBS))
     assert adv["model"] == "arm" and adv["arm"] is None
     assert [c["verb"] for c in adv["commands"]] == sorted(NODE_LOCAL_VERBS + SAFETY_VERBS)
+
+
+def test_advert_model_falls_back_to_arm_when_the_robot_is_not_named(caps):
+    for robot in (None, ""):
+        adv = capabilities_advert("arm1", 1000, {**caps, "robot": robot}, set(SAFETY_VERBS))
+        assert adv["model"] == "arm"
+    del caps["robot"]
+    assert capabilities_advert("arm1", 1000, caps, set(SAFETY_VERBS))["model"] == "arm"

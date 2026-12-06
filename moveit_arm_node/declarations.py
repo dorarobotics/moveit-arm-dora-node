@@ -85,7 +85,7 @@ def capabilities_advert(
     return {
         "spec_version": "1.0.0",
         "vendor": VENDOR,
-        "model": capabilities.get("robot", "arm") if capabilities is not None else "arm",
+        "model": (capabilities.get("robot") if capabilities is not None else None) or "arm",
         "robot_id": robot_id,
         "heartbeat_timeout_ms": heartbeat_timeout_ms,
         "safety": {"heartbeat_timeout_ms": heartbeat_timeout_ms},

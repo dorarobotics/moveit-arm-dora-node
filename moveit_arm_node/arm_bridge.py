@@ -38,6 +38,9 @@ class ArmReply:
     reason: str = ""
     motion_id: str | None = None
     motion: dict[str, Any] | None = None
+    # False: the command never went out (the capabilities could not be read first, or the
+    # bridge is silent), so arm_api cannot have taken it
+    sent: bool = True
 
     @classmethod
     def from_api(cls, reply: dict[str, Any]) -> ArmReply:
@@ -53,8 +56,8 @@ class ArmReply:
         )
 
     @classmethod
-    def unreachable(cls, why: str) -> ArmReply:
-        return cls(ok=False, result=UNREACHABLE, reason=why)
+    def unreachable(cls, why: str, *, sent: bool = True) -> ArmReply:
+        return cls(ok=False, result=UNREACHABLE, reason=why, sent=sent)
 
 
 @dataclass(frozen=True)
@@ -178,7 +181,9 @@ class DoraMoveitArmBridge:
     def _silent(self) -> ArmReply | None:
         with self._lock:
             refusal = self._refusal
-        return None if refusal is None else ArmReply(ok=False, result=refusal[0], reason=refusal[1])
+        if refusal is None:
+            return None
+        return ArmReply(ok=False, result=refusal[0], reason=refusal[1], sent=False)
 
     def _ready(self) -> ArmReply | None:
         """None when commands may be sent; otherwise the reply to give instead."""
@@ -190,7 +195,7 @@ class DoraMoveitArmBridge:
             try:
                 self._read_capabilities()
             except ArmApiError as exc:
-                return ArmReply.unreachable(str(exc))
+                return ArmReply.unreachable(str(exc), sent=False)
         return self._silent()
 
     # ---- commands ----

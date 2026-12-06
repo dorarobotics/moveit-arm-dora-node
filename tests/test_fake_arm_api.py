@@ -196,3 +196,18 @@ def test_datagram_of_4096_bytes_is_parsed():
     raw = _padded(4096)
     assert len(raw) == 4096
     assert fake.handle_raw(raw)["ok"] and fake.latched
+
+
+def test_the_request_log_is_bounded():
+    from moveit_arm_node.fake_arm_api import MAX_REQUESTS
+
+    fake = FakeArmApi()
+    try:
+        assert fake.max_requests == MAX_REQUESTS == 10000
+        fake.max_requests = 3
+        for i in range(5):
+            _send(fake, cmd="status", id=f"r{i}")
+        assert isinstance(fake.requests, list)  # tests compare it with lists
+        assert [r["id"] for r in fake.requests] == ["r2", "r3", "r4"]  # the latest are kept
+    finally:
+        fake.stop()

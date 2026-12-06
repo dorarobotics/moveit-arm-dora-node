@@ -544,3 +544,23 @@ def test_a_failing_stop_after_an_error_still_frees_the_slot():
     with pytest.raises(RuntimeError, match="bridge broken"):
         n.dispatch(NAMED, {"name": "ready", "control_source": "a"})
     assert n._motions == {} and n._guard.holder is None
+
+
+def test_a_move_that_never_went_out_is_not_stopped():
+    # The capabilities could not be read before the move: nothing was sent, so nothing to stop.
+    n, b = _node()
+    b.move_reply = ArmReply.unreachable("arm_api not reachable (capabilities)", sent=False)
+    out = n.dispatch(NAMED, {"name": "ready", "control_source": "a"})
+    assert (out["ok"], out["code"]) == (False, "VENDOR_ERROR")
+    assert out["data"] == {"arm_api_result": "unreachable",
+                           "arm_api_reason": "arm_api not reachable (capabilities)"}
+    assert b.sent == [] and n._guard.holder is None and n._watchdog._armed is False
+
+
+def test_motion_verb_while_arm_api_down_sends_no_stop():
+    bridge = DoraMoveitArmBridge(ArmApiClient(f"127.0.0.1:{closed_udp_port()}", timeout_s=0.5))
+    n = _install(MoveItArmNode(robot_id="arm-test", arm_bridge=bridge))
+    stops: list[Any] = []
+    bridge.stop = lambda **kw: stops.append(kw)  # type: ignore[method-assign]
+    out = n.dispatch(NAMED, {"name": "ready", "control_source": "a"})
+    assert out["data"]["arm_api_result"] == "unreachable" and stops == []

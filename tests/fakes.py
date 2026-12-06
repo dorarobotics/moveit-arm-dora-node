@@ -57,6 +57,8 @@ class FakeArmBridge:
         self._ids = 0
 
     def move(self, cmd: str, **fields: Any) -> ArmReply:
+        if self.move_reply is not None and not self.move_reply.sent:
+            return self.move_reply  # it never went out
         if fields.get("motion_id") is None:
             self._ids += 1
             fields["motion_id"] = f"m{self._ids}"

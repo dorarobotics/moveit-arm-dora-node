@@ -44,7 +44,7 @@ a deadman on `robot.heartbeat`, and the `state` and `safety_event` streams.
 | `vendor.dora_moveit.arm.state.get` | `status` | the state (see [State stream](#state-stream)), from the latest status poll |
 | `robot.estop` `{"reason": "..."}` | `estop` | at once; the node latches, and arm_api latches its gate until a person at the robot releases it |
 | `robot.heartbeat` | — | feeds the deadman |
-| `robot.release_control` `{"control_source": "..."}` | `stop`, only for the holder's unfinished motion | frees the controller slot and disarms the deadman |
+| `robot.release_control` `{"control_source": "..."}` | `stop`, only for the holder's unfinished motion | frees the controller slot; disarms the deadman unless that stop was not taken |
 | `robot.get_capabilities` | — (capabilities, cached) | the advert |
 
 Every motion and gripper verb takes `control_source`: one caller holds the controller slot while a motion of
@@ -78,9 +78,12 @@ The node refuses by itself, sending nothing: params it cannot read (`INVALID_PAR
 motion of the node on the same resource (`CONTROLLER_BUSY`). `params` that is not a JSON object is
 `INVALID_PARAMS`, except for `robot.estop` and `motion.stop`, which take it as no params and still act. An
 error inside the node answers `VENDOR_ERROR` and the node goes on serving; a motion it was sending is
-stopped and its slot freed. A motion command that gets no reply is sent
-once more with the same `motion_id`; when that gets none either, the node sends a `stop` naming it, in case
-arm_command took it late, and answers `VENDOR_ERROR` (`unreachable`).
+stopped and its slot freed.
+
+A motion command that gets no reply is sent once more with the same `motion_id`; when that gets none
+either, the node sends a `stop` naming it, in case arm_command took it late, and answers `VENDOR_ERROR`
+(`unreachable`). When arm_api does not answer the capabilities read that comes before the first command,
+the command never goes out: the node answers `VENDOR_ERROR` (`unreachable`) and sends no `stop`.
 
 ### Advert and safety tiers
 
@@ -99,8 +102,14 @@ publishes the advert again whenever it changes (capabilities read, arm_command r
 
 ### Through the octos bridge
 
-- **Set the bridge's `CMD_TIMEOUT_S` to 40 or more.** Motion verbs reply when the motion ends, and the
-  reply may take up to the reply deadline (35 s by default). A bridge timeout of 30 s would give up first.
+- **Set the bridge's `CMD_TIMEOUT_S` above the reply deadline, with room for the round trips.** Motion
+  verbs reply when the motion ends: up to the reply deadline (`MOTION_REPLY_DEADLINE_S`, by default arm_api's
+  motion timeout + 5 s, so 35 s), plus the round trips before and after it (the move and its resend, and at
+  the deadline a `stop` and its resend: up to four `DORA_MOVEIT_ARM_API_TIMEOUT_S`). 40 covers only the
+  defaults (a 30 s motion timeout + 5 s, 1 s reply timeouts). When you raise `MOTION_REPLY_DEADLINE_S`, the
+  arm's motion timeout (dora-moveit's `ARM_COMMAND_MOTION_TIMEOUT_S`) or `DORA_MOVEIT_ARM_API_TIMEOUT_S`,
+  raise `CMD_TIMEOUT_S` too: at least the reply deadline + 4 × the reply timeout + 1 s. A shorter bridge
+  timeout gives up before the reply comes.
 - A bridge with `MAX_ALLOWED_TIER=safe_motion` (a common default) passes the `observe` and `safe_motion`
   verbs, and always passes `emergency_override` verbs such as `robot.estop`. A verb without a tier would be
   filtered out; every verb here has one.
@@ -206,17 +215,23 @@ with that `arm_api_result`, and `state.arm_api.error` says why.
   waiting `VENDOR_ERROR` "node stopping" while dora still takes its outputs. If the process is killed
   outright, nothing is sent: the motion runs to its end or to arm_api's motion timeout.
 - **`robot.release_control`** by the holder first sends a `stop` naming the holder's unfinished motion, if
-  there is one, so that no motion runs on unwatched; then it frees the slot and disarms the deadman. A call
-  by anyone else changes nothing.
+  there is one, so that no motion runs on unwatched; then it frees the slot. It disarms the deadman only when
+  that stop was taken (`ok`) or the motion had already ended (`not_active`), or when there was nothing to
+  stop. When arm_api does not take the stop (no reply, a refusal), the deadman stays armed while the motion
+  is unfinished: without heartbeats it fires, latches the node and sends its own `stop`. A call by anyone
+  else changes nothing.
 
 Limits:
 
 - Through octos, the bridge sends the heartbeats on its own, so the deadman catches a dead bridge, not a lost
   agent. A lost agent is bounded by dora-moveit: a relative move by `max_relative_step_m` (0.10 m), every
   motion by the motion timeout (30 s).
-- A verb's round trips to arm_api run on the dora event thread (up to `DORA_MOVEIT_ARM_API_TIMEOUT_S` each,
-  and one resend when there is no reply). Heartbeats queue behind them, so a stalled arm_command can make
-  the deadman stop the arm. That is the safe direction.
+- A verb's round trips to arm_api run on the dora event thread, up to `DORA_MOVEIT_ARM_API_TIMEOUT_S` each.
+  A motion verb can hold the thread for up to four of them when none is answered (the move, its resend, a
+  `stop` naming it and that stop's resend), or three (the move, its resend and a lookup of the motion);
+  `robot.estop`, `motion.stop` and `robot.release_control` for two (the command and its resend). With the
+  default 1 s timeout that is up to 4 s, with the largest allowed (10 s) up to 40 s. Heartbeats queue behind
+  them, so a stalled arm_command can make the deadman stop the arm. That is the safe direction.
 
 ## Quick start (no robot)
 
@@ -260,7 +275,8 @@ Then start the example dataflow with its `fake_arm_api` node removed: `moveit_ar
 
 Run arm_command in the arm's own dataflow: render the arm's package with `--package builtin:arm_command
 --app arm_command`. Run moveit-arm on the same computer, with `DORA_MOVEIT_ARM_API` pointing at
-arm_command's application port. Set the octos bridge's `CMD_TIMEOUT_S` to 40 or more, and keep
+arm_command's application port. Set the octos bridge's `CMD_TIMEOUT_S` above the reply deadline (40 or
+more with the defaults; see [Through the octos bridge](#through-the-octos-bridge)), and keep
 `HEARTBEAT_TIMEOUT_MS` above 0. Powered steps (power, enabling the arm, releasing an e-stop) follow the arm
 package's own README.
 

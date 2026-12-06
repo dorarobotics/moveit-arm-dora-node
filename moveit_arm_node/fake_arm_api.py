@@ -39,6 +39,7 @@ MAX_STEP_M = 0.1
 TOOL_MOVE_S = 0.5
 HISTORY = 32
 MAX_DATAGRAM = 4096
+MAX_REQUESTS = 10000  # the request log keeps the latest ones, so a long run stays bounded
 _ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 _TOLERANCES = {
     "setpoint_expiry_s": 0.1, "stop_velocity": 0.05, "still_window_s": 0.2,
@@ -158,7 +159,8 @@ class FakeArmApi:
         self.fail_next: str | None = None  # the next arm motion ends ABORTED with this reason
         self.gripper_blocks = False  # a gripper motion stops short and holds: result "blocked"
         # views
-        self.requests: list[dict[str, Any]] = []  # every request received, for tests
+        self.requests: list[dict[str, Any]] = []  # the latest requests received, for tests
+        self.max_requests = MAX_REQUESTS
         self._lock = threading.Lock()
         self._running = False
         self._thread: threading.Thread | None = None
@@ -251,6 +253,8 @@ class FakeArmApi:
         """The reply to one application-port request."""
         with self._lock:
             self.requests.append(dict(request))
+            if len(self.requests) > self.max_requests:
+                del self.requests[: len(self.requests) - self.max_requests]
             return self._dispatch(request)
 
     def _reply(self, req: dict[str, Any] | None, result: str, reason: str = "",

@@ -5,6 +5,8 @@ import logging
 import time
 from typing import Any
 
+import pytest
+
 from moveit_arm_node.arm_bridge import ArmReply
 from moveit_arm_node.node import MoveItArmNode
 from tests.fakes import FakeArmBridge, arm_status
@@ -446,3 +448,57 @@ def test_stop_unfinished_survives_a_failing_stop():
     b.stop = failing_stop  # type: ignore[method-assign]
     assert n.stop_unfinished() == [mid, gid]
     assert calls == [mid, gid]
+
+
+# ---- a deadman that fires after a latch; release_control whose stop is not answered ----
+
+
+def test_deadman_after_an_estop_keeps_the_reason_and_sends_no_stop():
+    n, b = _node(heartbeat_timeout_ms=20)
+    mid = _start(n, NAMED, {"name": "ready", "control_source": "a"})
+    n.dispatch("robot.estop", {"reason": "manual"})
+    assert [e["kind"] for e in n.drain_safety_events()] == ["estop"]
+    sent = len(b.sent)
+    n._on_heartbeat_timeout(time.monotonic())  # a tick that raced the estop's disarm
+    assert (n.is_estopped, n.estop_reason) == (True, "manual")
+    assert b.sent[sent:] == [] and n.drain_safety_events() == []
+    b.finish(mid, "CANCELED", "estop")
+    assert n.motion_outcome(mid)["msg"] == "motion canceled: estop"  # not heartbeat_timeout
+
+
+def test_deadman_after_its_own_latch_sends_no_second_stop():
+    n, b = _node(heartbeat_timeout_ms=20)
+    _start(n)
+    _expire(n)
+    assert _cmds(b).count("stop") == 1
+    n._on_heartbeat_timeout(time.monotonic())
+    assert _cmds(b).count("stop") == 1 and n.estop_reason == "heartbeat_timeout"
+    assert len(n.drain_safety_events()) == 1
+
+
+@pytest.mark.parametrize("result", ["unreachable", "refused_port", "estop_active"])
+def test_release_control_keeps_the_deadman_armed_unless_its_stop_was_taken(result):
+    n, b = _node(heartbeat_timeout_ms=20)
+    mid = _start(n, NAMED, {"name": "ready", "control_source": "a"})
+    b.reply = ArmReply(ok=False, result=result, reason="x")
+    assert n.dispatch("robot.release_control", {"control_source": "a"}) == {"ok": True, "code": "0"}
+    assert b.sent[-1] == ("stop", {"motion_id": mid})
+    assert n._guard.holder is None  # the slot is freed all the same
+    assert n._watchdog._armed is True  # the motion may still run: still watched
+    b.reply = ArmReply(ok=True, result="ok")
+    _expire(n)  # without heartbeats the deadman fires and stops the arm and the gripper
+    assert b.sent[-1] == ("stop", {}) and n.estop_reason == "heartbeat_timeout"
+
+
+def test_release_control_without_a_motion_disarms():
+    n, b = _node()
+    mid = _start(n, NAMED, {"name": "ready", "control_source": "a"})
+    b.reply = ArmReply(ok=False, result="not_active", reason="no active motion has this id")
+    n.dispatch("robot.release_control", {"control_source": "a"})
+    assert n._watchdog._armed is False
+    b.finish(mid, "SUCCEEDED")
+    n.motion_outcome(mid)
+    n._guard.acquire("b")  # a holder without a motion: nothing to stop
+    b.sent.clear()
+    n.dispatch("robot.release_control", {"control_source": "b"})
+    assert b.sent == [] and n._guard.holder is None and n._watchdog._armed is False

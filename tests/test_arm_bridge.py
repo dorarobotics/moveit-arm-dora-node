@@ -371,3 +371,27 @@ def test_record_finds_arm_and_gripper_motions():
 def test_command_constants():
     assert MOTION_CMDS == ("move_named", "move_joints", "move_pose", "move_relative")
     assert GRIPPER_CMDS == ("gripper", "gripper_open", "gripper_close")
+
+
+def test_a_move_that_never_went_out_says_so(fake):
+    b = _bridge(fake)
+    fake.stop()  # no capabilities yet, and none to be had: the move is never sent
+    r = b.move("move_named", name="home")
+    assert (r.ok, r.result, r.sent) == (False, UNREACHABLE, False)
+
+
+def test_a_move_without_a_reply_may_have_gone_out(fake, odd):
+    b = _odd_bridge(fake, odd)
+    b.poll()  # capabilities read
+    odd[0].lose = {"move_named"}
+    odd[0].drop = {"move_named"}  # the resend reaches the fake, but its reply is lost
+    r = b.move("move_named", name="home")
+    assert (r.ok, r.result, r.sent) == (False, UNREACHABLE, True)
+
+
+def test_a_silent_bridge_sends_nothing_and_says_so(fake):
+    fake.operator_port = fake.port
+    b = _bridge(fake)
+    b.poll()
+    assert b.move("move_named", name="home").sent is False
+    assert b.stop().sent is False
