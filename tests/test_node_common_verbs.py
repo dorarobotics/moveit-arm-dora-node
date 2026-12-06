@@ -1,78 +1,148 @@
+"""The four SPEC-V1 common verbs, over a FakeArmBridge."""
+from __future__ import annotations
+
+import time
+
+from moveit_arm_node.arm_bridge import ArmReply
+from moveit_arm_node.declarations import arm_declaration, capabilities_advert
 from moveit_arm_node.node import MoveItArmNode
+from tests.fakes import FakeArmBridge, arm_status
+
+ROBOT_VERBS = ["robot.estop", "robot.get_capabilities", "robot.heartbeat",
+               "robot.release_control"]
+NOT_CONFIRMED = "estop latched in the node, but the arm did not confirm its e-stop"
 
 
-def test_heartbeat_verb_returns_ok_and_pets_watchdog():
-    node = MoveItArmNode(robot_id="ur5e-test", heartbeat_timeout_ms=1000)
-    node.install_common_verbs()
-    out = node.dispatch("robot.heartbeat", {})
-    assert out == {"ok": True, "code": "0"}
+def _node(heartbeat_timeout_ms: int = 1000) -> tuple[MoveItArmNode, FakeArmBridge]:
+    b = FakeArmBridge()
+    n = MoveItArmNode(robot_id="arm-test", heartbeat_timeout_ms=heartbeat_timeout_ms,
+                      arm_bridge=b)
+    n.install_common_verbs()
+    return n, b
+
+
+def test_heartbeat_ok():
+    n, b = _node()
+    assert n.dispatch("robot.heartbeat", {}) == {"ok": True, "code": "0"}
+    assert b.sent == []
 
 
 def test_heartbeat_when_watchdog_disabled_still_ok():
-    node = MoveItArmNode(robot_id="ur5e-test", heartbeat_timeout_ms=0)
-    node.install_common_verbs()
-    out = node.dispatch("robot.heartbeat", {})
-    assert out["ok"] is True
+    n, _ = _node(heartbeat_timeout_ms=0)
+    assert n.dispatch("robot.heartbeat", {})["ok"] is True
 
 
-def test_estop_records_state_and_returns_ok():
-    node = MoveItArmNode(robot_id="ur5e-test")
-    node.install_common_verbs()
-    out = node.dispatch("robot.estop", {"reason": "manual"})
-    assert out["ok"] is True
-    assert node.is_estopped is True
-    assert node.estop_reason == "manual"
+def test_estop_estops_the_arm():
+    n, b = _node()
+    out = n.dispatch("robot.estop", {"reason": "x"})
+    assert out == {"ok": True, "code": "0"}
+    assert ("estop", {"reason": "x"}) in b.sent
+    assert (n.is_estopped, n.estop_reason) == (True, "x")
+    assert n.drain_safety_events() == [
+        {"kind": "estop", "robot_id": "arm-test", "reason": "x", "seq": 1}
+    ]
+
+
+def test_estop_reports_when_the_arm_does_not_confirm():
+    n, b = _node()
+    b.reply = ArmReply.unreachable("no reply from arm_api")
+    out = n.dispatch("robot.estop", {"reason": "x"})
+    assert (out["ok"], out["code"]) == (False, "VENDOR_ERROR")
+    assert out["msg"].startswith(NOT_CONFIRMED)
+    assert out["data"] == {"arm_api_result": "unreachable",
+                           "arm_api_reason": "no reply from arm_api"}
+    assert (n.is_estopped, n.estop_reason) == (True, "x")  # latched all the same
+    assert [e["kind"] for e in n.drain_safety_events()] == ["estop"]
 
 
 def test_estop_reason_defaults_to_unspecified():
-    node = MoveItArmNode(robot_id="ur5e-test")
-    node.install_common_verbs()
-    out = node.dispatch("robot.estop", {})
-    assert out["ok"] is True
-    assert node.estop_reason == "unspecified"
+    n, b = _node()
+    assert n.dispatch("robot.estop", {})["ok"] is True
+    assert n.estop_reason == "unspecified"
+    assert b.sent == [("estop", {"reason": "unspecified"})]
 
 
-def test_release_control_frees_motion_lock():
-    node = MoveItArmNode(robot_id="ur5e-test")
-    node.install_common_verbs()
-    node._guard.acquire("caller-a")  # simulate prior motion verb acquired it
-    out = node.dispatch("robot.release_control", {"control_source": "caller-a"})
-    assert out["ok"] is True
-    assert node._guard.holder is None
+def test_estop_sends_at_most_64_characters_of_reason_to_the_arm():
+    n, b = _node()
+    long = "r" * 100
+    n.dispatch("robot.estop", {"reason": long})
+    assert b.sent == [("estop", {"reason": long[:64]})]
+    assert n.estop_reason == long
+
+
+def test_estop_with_a_reason_that_is_not_text_still_estops_the_arm():
+    n, b = _node()
+    assert n.dispatch("robot.estop", {"reason": 42})["ok"] is True
+    assert b.sent == [("estop", {"reason": "42"})]
+    assert n.is_estopped is True
+
+
+def test_estop_without_a_bridge_latches_the_node():
+    n = MoveItArmNode(robot_id="arm-test")
+    n.install_common_verbs()
+    assert n.dispatch("robot.estop", {"reason": "x"}) == {"ok": True, "code": "0"}
+    assert n.is_estopped is True
+
+
+def test_estop_latch_lasts():
+    n, _ = _node()
+    n.dispatch("robot.estop", {"reason": "x"})
+    n.dispatch("robot.heartbeat", {})
+    n.dispatch("robot.release_control", {"control_source": "a"})
+    assert (n.is_estopped, n.estop_reason) == (True, "x")
+
+
+def test_release_control_frees_the_slot_and_never_sends_release():
+    n, b = _node()
+    n._guard.acquire("caller-a")
+    n._watchdog.arm()
+    out = n.dispatch("robot.release_control", {"control_source": "caller-a"})
+    assert out == {"ok": True, "code": "0"}
+    assert n._guard.holder is None
+    assert n._watchdog._armed is False
+    assert b.sent == []
 
 
 def test_release_control_by_non_holder_is_ok_but_noop():
-    node = MoveItArmNode(robot_id="ur5e-test")
-    node.install_common_verbs()
-    node._guard.acquire("caller-a")
-    out = node.dispatch("robot.release_control", {"control_source": "stranger"})
-    assert out["ok"] is True   # spec: idempotent; never an error
-    assert node._guard.holder == "caller-a"
+    n, _ = _node()
+    n._guard.acquire("caller-a")
+    out = n.dispatch("robot.release_control", {"control_source": "stranger"})
+    assert out["ok"] is True  # idempotent; never an error
+    assert n._guard.holder == "caller-a"
 
 
-def test_get_capabilities_returns_spec_advert_shape():
-    node = MoveItArmNode(robot_id="ur5e-test")
-    node.install_common_verbs()
-    out = node.dispatch("robot.get_capabilities", {})
-    assert out["ok"] is True
-    data = out["data"]
-    assert data["spec_version"] == "1.0.0"
-    assert data["vendor"] == "moveit"
-    assert data["model"] == "arm"
-    # The bridge consumes advert["commands"][*]["verb"] — a flat verb list is not
-    # recognized. Each command must carry a verb and a safety_tier.
-    verbs = {cmd["verb"] for cmd in data["commands"]}
-    assert {"robot.heartbeat", "robot.estop", "robot.release_control",
-            "robot.get_capabilities"}.issubset(verbs)
-    assert all("safety_tier" in cmd for cmd in data["commands"])
-    assert "state" in data["streams"]
-    assert "safety_event" in data["streams"]
+def test_get_capabilities_is_the_generated_advert():
+    n, b = _node()
+    n.install_state_verbs()
+    before = n.dispatch("robot.get_capabilities", {})
+    assert before["ok"] is True
+    assert before["data"] == n.capabilities_advert()
+    assert [c["verb"] for c in before["data"]["commands"]] == ROBOT_VERBS
+    assert before["data"]["arm"] is None
+    b.set_view(arm_status())
+    caps = b.view().capabilities
+    after = n.dispatch("robot.get_capabilities", {})["data"]
+    assert after == capabilities_advert("arm-test", 1000, caps, n._verbs)
+    assert after["arm"] == arm_declaration(caps)
+    assert [c["verb"] for c in after["commands"]] == ROBOT_VERBS + [
+        "vendor.dora_moveit.arm.state.describe", "vendor.dora_moveit.arm.state.get"]
+    assert after["safety"] == {"heartbeat_timeout_ms": 1000}
 
 
 def test_dispatch_bad_args_returns_invalid_params():
-    node = MoveItArmNode(robot_id="ur5e-test")
-    node.install_common_verbs()
-    # estop takes only `reason`; an unexpected kwarg must not crash the loop.
-    out = node.dispatch("robot.estop", {"bogus": 1})
-    assert out["ok"] is False
-    assert out["code"] == "INVALID_PARAMS"
+    n, _ = _node()
+    out = n.dispatch("robot.heartbeat", {"bogus": 1})
+    assert (out["ok"], out["code"]) == (False, "INVALID_PARAMS")
+    assert "robot.heartbeat" in out["msg"]
+
+
+def test_heartbeat_timeout_latches_the_node():
+    n, _ = _node(heartbeat_timeout_ms=1)
+    n._watchdog.arm()
+    deadline = time.monotonic() + 2.0
+    while not n.is_estopped and time.monotonic() < deadline:
+        n.tick_watchdog()
+    assert (n.is_estopped, n.estop_reason) == (True, "heartbeat_timeout")
+    assert n.drain_safety_events() == [
+        {"kind": "heartbeat_timeout", "robot_id": "arm-test", "seq": 1}
+    ]

@@ -1,232 +1,314 @@
-"""Runtime/event-loop tests driven by a fake dora node (no real dora required)."""
+"""Runtime/event-loop tests: a fake dora node, the real DoraMoveitArmBridge, and arm_api 1.0
+served over UDP by FakeArmApi."""
+from __future__ import annotations
+
 import json
 import time
+from collections.abc import Callable, Iterator
+from typing import Any
 
 import pyarrow as pa
+import pytest
 
-from moveit_arm_node.gripper.noop import NoopGripper
+from moveit_arm_node.arm_api import ArmApiClient
+from moveit_arm_node.arm_bridge import DoraMoveitArmBridge
+from moveit_arm_node.declarations import arm_declaration
+from moveit_arm_node.fake_arm_api import FakeArmApi
 from moveit_arm_node.node import MoveItArmNode
 from moveit_arm_node.runtime import MoveItArmRuntime
-from tests.fakes import FakeMoveItBridge
+from tests.fakes import closed_udp_port
+
+RID = "arm-001"
+ROBOT_VERBS = ["robot.estop", "robot.get_capabilities", "robot.heartbeat",
+               "robot.release_control"]
+STATE_VERBS = ["vendor.dora_moveit.arm.state.describe", "vendor.dora_moveit.arm.state.get"]
 
 
 class FakeDoraNode:
     """Records send_output calls; decodes the pyarrow/JSON payloads."""
 
     def __init__(self) -> None:
-        self.outputs: list[tuple[str, dict]] = []
+        self.outputs: list[tuple[str, Any]] = []
 
-    def send_output(self, output_id: str, data) -> None:  # noqa: ANN001
+    def send_output(self, output_id: str, data: Any) -> None:
         self.outputs.append((output_id, json.loads(data.to_pylist()[0])))
 
-    def by_id(self, output_id: str) -> list[dict]:
-        return [payload for (oid, payload) in self.outputs if oid == output_id]
+    def by_id(self, output_id: str) -> list[Any]:
+        return [payload for (oid, payload) in list(self.outputs) if oid == output_id]
 
 
-def _runtime() -> tuple[MoveItArmRuntime, MoveItArmNode]:
-    node = MoveItArmNode(
-        robot_id="ur5e-001", moveit_bridge=FakeMoveItBridge(), gripper=NoopGripper()
-    )
+class PyEventLike:
+    """Stock dora-rs events: subscript-only, no ``.get``."""
+
+    def __init__(self, **fields: Any) -> None:
+        self._fields = fields
+
+    def __getitem__(self, key: str) -> Any:
+        return self._fields[key]
+
+
+@pytest.fixture
+def arm() -> Iterator[FakeArmApi]:
+    fake = FakeArmApi(auto_step=False).start()
+    yield fake
+    fake.stop()
+
+
+def _runtime(addr: str, heartbeat_timeout_ms: int = 1000) -> tuple[MoveItArmRuntime, MoveItArmNode]:
+    bridge = DoraMoveitArmBridge(ArmApiClient(addr, timeout_s=0.5))
+    node = MoveItArmNode(robot_id=RID, heartbeat_timeout_ms=heartbeat_timeout_ms,
+                         arm_bridge=bridge)
     node.install_common_verbs()
-    node.install_motion_verbs()
-    node.install_gripper_verbs()
-    node.install_scene_verbs()
+    node.install_state_verbs()
     return MoveItArmRuntime(node), node
 
 
-def _cmd_request(envelope: dict) -> dict:
-    return {"type": "INPUT", "id": "cmd_request", "value": pa.array([json.dumps(envelope)])}
+def _cmd_request(verb: str, params: dict[str, Any], request_id: str = "r1",
+                 target: str | None = RID) -> dict[str, Any]:
+    env = {"verb": verb, "params": params, "request_id": request_id, "target": target}
+    return {"type": "INPUT", "id": "cmd_request", "value": pa.array([json.dumps(env)])}
 
 
-def test_start_publishes_capabilities_advert_with_commands():
-    rt, _ = _runtime()
+def _call(rt: MoveItArmRuntime, verb: str, params: dict[str, Any] | None = None) -> Any:
+    fake = FakeDoraNode()
+    rt.on_event(_cmd_request(verb, params or {}), fake)
+    (resp,) = fake.by_id("cmd_response")
+    return resp
+
+
+def _wait_for(cond: Callable[[], bool], timeout_s: float = 3.0) -> bool:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if cond():
+            return True
+        time.sleep(0.01)
+    return cond()
+
+
+def _verbs(advert: dict[str, Any]) -> list[str]:
+    return [c["verb"] for c in advert["commands"]]
+
+
+def test_start_publishes_an_advert_at_once():
+    rt, _ = _runtime(f"127.0.0.1:{closed_udp_port()}")  # arm_api is not running
     fake = FakeDoraNode()
     rt.start(fake)
-    rt.stop()
-    caps = fake.by_id("capabilities")
-    assert len(caps) == 1
-    verbs = {cmd["verb"] for cmd in caps[0]["commands"]}
-    assert "vendor.moveit.arm.move_to_pose" in verbs
-    assert all("safety_tier" in cmd for cmd in caps[0]["commands"])
+    try:
+        oid, advert = fake.outputs[0]  # before any worker ran
+    finally:
+        rt.stop()
+    assert oid == "capabilities"
+    assert advert["robot_id"] == RID and advert["arm"] is None
+    assert _verbs(advert) == ROBOT_VERBS
 
 
-def test_on_event_dispatches_and_echoes_request_id():
-    rt, _ = _runtime()
+def test_advert_reemitted_when_capabilities_arrive():
+    port = closed_udp_port()
+    rt, _ = _runtime(f"127.0.0.1:{port}")
     fake = FakeDoraNode()
-    env = {"verb": "robot.heartbeat", "params": {}, "request_id": "r1", "target": "ur5e-001"}
-    assert rt.on_event(_cmd_request(env), fake) is True
-    resp = fake.by_id("cmd_response")
-    assert len(resp) == 1
-    assert resp[0]["ok"] is True
-    assert resp[0]["request_id"] == "r1"
+    rt.start(fake)
+    try:
+        rt.poll_arm_once(fake)  # arm_api is not running yet: nothing new to say
+        assert len(fake.by_id("capabilities")) == 1
+        with FakeArmApi(port=port, auto_step=False) as arm:
+            rt.poll_arm_once(fake)
+            adverts = fake.by_id("capabilities")
+            assert len(adverts) == 2  # emitted once, by this poll or the status worker
+            rt.poll_arm_once(fake)
+            assert len(fake.by_id("capabilities")) == 2  # unchanged: not emitted again
+            caps = arm.handle({"cmd": "capabilities"})["capabilities"]
+    finally:
+        rt.stop()
+    assert adverts[1]["arm"] == arm_declaration(caps)
+    assert _verbs(adverts[1]) == ROBOT_VERBS + STATE_VERBS
+    assert adverts[1]["model"] == "fake_arm"
 
 
-def test_motion_verb_withholds_response_and_records_pending():
-    rt, node = _runtime()
+def test_advert_reemitted_on_instance_change(arm):
+    rt, _ = _runtime(arm.addr)
     fake = FakeDoraNode()
-    env = {
-        "verb": "vendor.moveit.arm.move_to_named",
-        "params": {"name": "home", "control_source": "c"},
-        "request_id": "r2",
-        "target": "ur5e-001",
-    }
-    rt.on_event(_cmd_request(env), fake)
-    assert fake.by_id("cmd_response") == []
-    assert rt._pending is not None
-    assert rt._pending.request.request_id == "r2"
+    rt.poll_arm_once(fake)
+    rt.poll_arm_once(fake)
+    (first,) = fake.by_id("capabilities")
+    arm.restart()
+    rt.poll_arm_once(fake)
+    adverts = fake.by_id("capabilities")
+    assert len(adverts) == 2
+    assert adverts[1]["arm"]["instance_id"] == arm.instance_id != first["arm"]["instance_id"]
 
 
-def test_pending_resolves_to_ok_when_motion_succeeds():
-    rt, node = _runtime()
+def test_on_event_dispatches_and_echoes_request_id(arm):
+    rt, _ = _runtime(arm.addr)
+    resp = _call(rt, "robot.heartbeat")
+    assert (resp["ok"], resp["code"], resp["request_id"]) == (True, "0", "r1")
+    assert arm.requests == []  # node-local
+
+
+def test_on_event_accepts_a_request_without_target(arm):
+    rt, _ = _runtime(arm.addr)
     fake = FakeDoraNode()
-    env = {
-        "verb": "vendor.moveit.arm.move_to_named",
-        "params": {"name": "home", "control_source": "c"},
-        "request_id": "r3",
-        "target": "ur5e-001",
-    }
-    rt.on_event(_cmd_request(env), fake)
-    node._bridge.status = ("succeeded", "")
-    rt.on_event({"type": "INPUT", "id": "joint_positions", "value": pa.array([0.0])}, fake)
-    resp = fake.by_id("cmd_response")
-    assert len(resp) == 1
-    assert resp[0]["request_id"] == "r3"
-    assert resp[0]["ok"] is True
-    assert rt._pending is None
+    rt.on_event(_cmd_request("robot.heartbeat", {}, target=None), fake)
+    assert len(fake.by_id("cmd_response")) == 1
 
 
-def test_pending_resolves_to_vendor_error_on_failure():
-    rt, node = _runtime()
+def test_on_event_takes_subscript_only_events(arm):
+    rt, _ = _runtime(arm.addr)
     fake = FakeDoraNode()
-    env = {
-        "verb": "vendor.moveit.arm.move_to_named",
-        "params": {"name": "home", "control_source": "c"},
-        "request_id": "r4", "target": "ur5e-001",
-    }
-    rt.on_event(_cmd_request(env), fake)
-    node._bridge.status = ("failed", "no path found")
-    rt.on_event({"type": "INPUT", "id": "joint_positions", "value": pa.array([0.0])}, fake)
-    resp = fake.by_id("cmd_response")
-    assert resp[0]["ok"] is False
-    assert resp[0]["code"] == "VENDOR_ERROR"
-    assert "no path" in resp[0]["msg"]
-    assert rt._pending is None
+    ev = _cmd_request("robot.heartbeat", {})
+    assert rt.on_event(PyEventLike(**ev), fake) is True
+    assert fake.by_id("cmd_response")[0]["ok"] is True
+    assert rt.on_event(PyEventLike(type="STOP"), fake) is False
 
 
-def test_second_motion_while_pending_is_controller_busy():
-    rt, node = _runtime()
+def test_on_event_drops_foreign_target(arm):
+    rt, _ = _runtime(arm.addr)
     fake = FakeDoraNode()
-    first = {
-        "verb": "vendor.moveit.arm.move_to_named",
-        "params": {"name": "home", "control_source": "c"},
-        "request_id": "r5", "target": "ur5e-001",
-    }
-    rt.on_event(_cmd_request(first), fake)
-    second = {
-        "verb": "vendor.moveit.arm.move_to_joint_state",
-        "params": {"joints": [0.0] * 6, "control_source": "c"},
-        "request_id": "r6", "target": "ur5e-001",
-    }
-    rt.on_event(_cmd_request(second), fake)
-    resp = fake.by_id("cmd_response")
-    assert len(resp) == 1
-    assert resp[0]["request_id"] == "r6"
-    assert resp[0]["code"] == "CONTROLLER_BUSY"
-    assert sum(1 for c in node._bridge.calls if c[0] == "start_move_to_joint_state") == 0
+    rt.on_event(_cmd_request("robot.estop", {}, target="other"), fake)
+    assert fake.outputs == []
+    assert arm.requests == []
 
 
-def test_estop_while_pending_aborts_promptly():
-    rt, node = _runtime()
+def test_on_event_ignores_other_inputs(arm):
+    rt, _ = _runtime(arm.addr)
     fake = FakeDoraNode()
-    env = {
-        "verb": "vendor.moveit.arm.move_to_named",
-        "params": {"name": "home", "control_source": "c"},
-        "request_id": "r7", "target": "ur5e-001",
-    }
-    rt.on_event(_cmd_request(env), fake)
-    estop = {"verb": "robot.estop", "params": {"reason": "manual"},
-             "request_id": "r8", "target": "ur5e-001"}
-    rt.on_event(_cmd_request(estop), fake)
-    aborted = [r for r in fake.by_id("cmd_response") if r["request_id"] == "r7"]
-    assert len(aborted) == 1
-    assert aborted[0]["ok"] is False
-    assert aborted[0]["code"] == "VENDOR_ERROR"
-    assert "estop" in aborted[0]["msg"].lower()
-    assert node._bridge.stopped is True
-    assert rt._pending is None
-
-
-def test_pending_times_out_after_deadline():
-    import time as _time
-    rt, node = _runtime()
-    fake = FakeDoraNode()
-    env = {
-        "verb": "vendor.moveit.arm.move_to_named",
-        "params": {"name": "home", "control_source": "c"},
-        "request_id": "r9", "target": "ur5e-001",
-    }
-    rt.on_event(_cmd_request(env), fake)
-    rt._pending.started = _time.monotonic() - (rt.MOTION_DEADLINE_S + 1.0)
-    rt.on_event({"type": "INPUT", "id": "joint_positions", "value": pa.array([0.0])}, fake)
-    resp = [r for r in fake.by_id("cmd_response") if r["request_id"] == "r9"]
-    assert resp[0]["ok"] is False
-    assert resp[0]["code"] == "BRIDGE_TIMEOUT"
-    assert rt._pending is None
-
-
-def test_on_event_drops_foreign_target():
-    rt, _ = _runtime()
-    fake = FakeDoraNode()
-    env = {"verb": "robot.heartbeat", "params": {}, "request_id": "r1", "target": "other"}
-    rt.on_event(_cmd_request(env), fake)
-    assert fake.by_id("cmd_response") == []
-
-
-def test_on_event_malformed_json_does_not_crash():
-    rt, _ = _runtime()
-    fake = FakeDoraNode()
-    ev = {"type": "INPUT", "id": "cmd_request", "value": pa.array(["{not json"])}
+    ev = {"type": "INPUT", "id": "joint_positions", "value": pa.array([json.dumps([0.0])])}
     assert rt.on_event(ev, fake) is True
-    assert fake.by_id("cmd_response") == []
+    assert rt.on_event({"type": "ERROR", "error": "x"}, fake) is True
+    assert fake.outputs == []
 
 
-def test_on_event_stop_returns_false():
-    rt, _ = _runtime()
+def test_on_event_malformed_json_does_not_crash(arm):
+    rt, _ = _runtime(arm.addr)
+    fake = FakeDoraNode()
+    for value in (pa.array(["{nope"]), pa.array([json.dumps([1, 2])]), pa.array([], pa.string())):
+        ev = {"type": "INPUT", "id": "cmd_request", "value": value}
+        assert rt.on_event(ev, fake) is True
+    assert fake.outputs == []
+
+
+def test_on_event_without_verb_is_invalid_params(arm):
+    rt, _ = _runtime(arm.addr)
+    fake = FakeDoraNode()
+    env = {"request_id": "x", "target": RID}
+    rt.on_event({"type": "INPUT", "id": "cmd_request", "value": pa.array([json.dumps(env)])},
+                fake)
+    (resp,) = fake.by_id("cmd_response")
+    assert (resp["ok"], resp["code"], resp["request_id"]) == (False, "INVALID_PARAMS", "x")
+
+
+def test_on_event_stop_returns_false(arm):
+    rt, _ = _runtime(arm.addr)
     assert rt.on_event({"type": "STOP"}, FakeDoraNode()) is False
 
 
-def test_publish_state_once_emits_snapshot():
-    rt, _ = _runtime()
+def test_estop_reaches_arm_api(arm):
+    rt, _ = _runtime(arm.addr)
+    assert _call(rt, "robot.estop", {"reason": "manual"})["ok"] is True
+    assert arm.latched is True
+    assert [(r["cmd"], r.get("reason")) for r in arm.requests] == [("estop", "manual")]
+    rt.poll_arm_once(FakeDoraNode())
     fake = FakeDoraNode()
+    rt.publish_state_once(fake)
+    state = fake.by_id("state")[0]
+    assert (state["estopped"], state["estop_reason"]) == (True, "manual")
+    assert state["arm_api"]["latched"] is True
+    (event,) = fake.by_id("safety_event")
+    assert (event["kind"], event["robot_id"], event["reason"]) == ("estop", RID, "manual")
+
+
+def test_estop_when_arm_api_is_not_running():
+    rt, node = _runtime(f"127.0.0.1:{closed_udp_port()}")
+    t0 = time.monotonic()
+    resp = _call(rt, "robot.estop", {"reason": "manual"})
+    assert time.monotonic() - t0 < 0.4  # refused at once, no timeout wait
+    assert (resp["ok"], resp["code"]) == (False, "VENDOR_ERROR")
+    assert resp["data"]["arm_api_result"] == "unreachable"
+    assert node.is_estopped is True
+
+
+def test_arm_api_not_running():
+    rt, _ = _runtime(f"127.0.0.1:{closed_udp_port()}")
+    resp = _call(rt, "vendor.dora_moveit.arm.state.describe")
+    assert (resp["ok"], resp["code"]) == (False, "VENDOR_ERROR")
+    assert "no capabilities" in resp["msg"]
+    rt.poll_arm_once(FakeDoraNode())
+    fake = FakeDoraNode()
+    rt.publish_state_once(fake)
+    state = fake.by_id("state")[0]
+    assert state["arm_api"]["connected"] is False
+    assert "not reachable" in state["arm_api"]["error"]
+    assert state["joint_positions"] is None
+
+
+def test_state_verbs_over_arm_api(arm):
+    rt, _ = _runtime(arm.addr)
+    rt.poll_arm_once(FakeDoraNode())
+    resp = _call(rt, "vendor.dora_moveit.arm.state.get")
+    assert resp["ok"] is True
+    assert resp["data"]["joint_positions"] == arm.joints
+    assert resp["data"]["arm_api"]["instance_id"] == arm.instance_id
+    resp = _call(rt, "vendor.dora_moveit.arm.state.describe")
+    assert resp["data"]["named_poses"] == ["home", "ready", "safe"]
+
+
+def test_latch_at_the_robot_shows_in_state(arm):
+    rt, node = _runtime(arm.addr)
+    arm.operator("estop")
+    rt.poll_arm_once(FakeDoraNode())
+    fake = FakeDoraNode()
+    rt.publish_state_once(fake)
+    state = fake.by_id("state")[0]
+    assert (state["estopped"], state["estop_reason"]) == (True, "arm_api:operator")
+    arm.operator("release")
+    rt.poll_arm_once(FakeDoraNode())
+    rt.publish_state_once(fake)
+    assert fake.by_id("state")[1]["estopped"] is False
+    assert node.is_estopped is False
+
+
+def test_the_operator_port_silences_the_node(arm):
+    arm.operator_port = arm.port  # arm_api reports this port as its operator port
+    rt, _ = _runtime(arm.addr)
+    rt.poll_arm_once(FakeDoraNode())
+    resp = _call(rt, "robot.estop", {"reason": "x"})
+    assert (resp["ok"], resp["code"]) == (False, "VENDOR_ERROR")
+    assert resp["data"]["arm_api_result"] == "refused_port"
+    assert [r["cmd"] for r in arm.requests] == ["capabilities"]  # nothing else was sent
+    fake = FakeDoraNode()
+    rt.publish_state_once(fake)
+    assert "operator port" in fake.by_id("state")[0]["arm_api"]["error"]
+
+
+def test_publish_state_once_emits_snapshot(arm):
+    rt, _ = _runtime(arm.addr)
+    fake = FakeDoraNode()
+    rt.publish_state_once(fake)
     rt.publish_state_once(fake)
     states = fake.by_id("state")
-    assert len(states) == 1
-    assert states[0]["robot_id"] == "ur5e-001"
-    assert len(states[0]["joint_positions"]) == 6
+    assert [s["seq"] for s in states] == [1, 2]
+    assert states[0]["robot_id"] == RID
 
 
-def test_publish_state_flushes_estop_safety_event():
-    rt, node = _runtime()
-    fake = FakeDoraNode()
+def test_tick_watchdog_once_flushes_safety_events(arm):
+    rt, node = _runtime(arm.addr)
     node.dispatch("robot.estop", {"reason": "manual"})
-    rt.publish_state_once(fake)
-    assert any(e["kind"] == "estop" for e in fake.by_id("safety_event"))
-
-
-def test_watchdog_tick_publishes_deadman_and_estops():
-    node = MoveItArmNode(
-        robot_id="ur5e-001", moveit_bridge=FakeMoveItBridge(),
-        gripper=NoopGripper(), heartbeat_timeout_ms=20,
-    )
-    node.install_common_verbs()
-    node.install_motion_verbs()
-    rt = MoveItArmRuntime(node)
     fake = FakeDoraNode()
-    node.dispatch(
-        "vendor.moveit.arm.move_to_joint_state",
-        {"joints": [0.0] * 6, "control_source": "c"},
-    )
-    time.sleep(0.05)
     rt.tick_watchdog_once(fake)
-    assert node.is_estopped is True
-    assert any(e["kind"] == "heartbeat_timeout" for e in fake.by_id("safety_event"))
+    assert [e["kind"] for e in fake.by_id("safety_event")] == ["estop"]
+    rt.tick_watchdog_once(fake)
+    assert len(fake.by_id("safety_event")) == 1  # drained
+
+
+def test_worker_threads_poll_and_stream_state(arm):
+    rt, _ = _runtime(arm.addr)
+    fake = FakeDoraNode()
+    rt.start(fake)
+    workers = list(rt._workers)
+    try:
+        assert _wait_for(lambda: any(s["arm_api"]["connected"] for s in fake.by_id("state")))
+        assert _wait_for(lambda: len(fake.by_id("capabilities")) == 2)
+    finally:
+        rt.stop()
+    assert len(workers) == 3 and not any(t.is_alive() for t in workers)
+    assert any(r["cmd"] == "status" for r in arm.requests)
+    assert fake.by_id("capabilities")[1]["arm"]["instance_id"] == arm.instance_id

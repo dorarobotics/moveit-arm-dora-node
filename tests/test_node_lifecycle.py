@@ -1,65 +1,54 @@
-"""Lifecycle invariants: clean construction, verb registration, estop reset."""
-from moveit_arm_node.gripper.noop import NoopGripper
+"""Lifecycle invariants: clean construction, registration, the node's latch."""
+from __future__ import annotations
+
+import pytest
+
 from moveit_arm_node.node import MoveItArmNode
-from tests.fakes import FakeMoveItBridge
+from tests.fakes import FakeArmBridge, arm_status
 
 
 def test_node_starts_with_no_verbs():
-    n = MoveItArmNode(robot_id="ur5e-test")
+    n = MoveItArmNode(robot_id="arm-test")
     assert n.dispatch("robot.heartbeat", {}) == {
-        "ok": False, "code": "INVALID_PARAMS",
-        "msg": "unknown verb: robot.heartbeat",
+        "ok": False, "code": "INVALID_PARAMS", "msg": "unknown verb: robot.heartbeat",
     }
 
 
-def test_install_common_verbs_idempotent_double_call_raises():
-    n = MoveItArmNode(robot_id="ur5e-test")
+def test_install_common_verbs_twice_raises():
+    n = MoveItArmNode(robot_id="arm-test")
     n.install_common_verbs()
-    try:
+    with pytest.raises(ValueError, match="already registered"):
         n.install_common_verbs()
-    except ValueError as e:
-        assert "already registered" in str(e)
-    else:
-        raise AssertionError("expected ValueError on duplicate registration")
+
+
+def test_state_verbs_need_a_bridge():
+    n = MoveItArmNode(robot_id="arm-test")
+    with pytest.raises(ValueError, match="arm_bridge"):
+        n.install_state_verbs()
 
 
 def test_full_install_sequence():
-    n = MoveItArmNode(
-        robot_id="ur5e-test", moveit_bridge=FakeMoveItBridge(), gripper=NoopGripper()
-    )
+    b = FakeArmBridge()
+    n = MoveItArmNode(robot_id="arm-test", arm_bridge=b)
     n.install_common_verbs()
-    n.install_motion_verbs()
-    n.install_gripper_verbs()
-    n.install_scene_verbs()
-    caps = n.dispatch("robot.get_capabilities", {})
-    verbs = {cmd["verb"] for cmd in caps["data"]["commands"]}
-    expected_subset = {
-        "robot.heartbeat", "robot.estop", "robot.release_control",
-        "robot.get_capabilities",
-        "vendor.moveit.arm.move_to_pose",
-        "vendor.moveit.arm.move_to_joint_state",
-        "vendor.moveit.arm.move_to_named",
-        "vendor.moveit.arm.plan", "vendor.moveit.arm.execute",
-        "vendor.moveit.arm.gripper.set",
-        "vendor.moveit.arm.gripper.open",
-        "vendor.moveit.arm.gripper.close",
-        "vendor.moveit.arm.scene.add_collision",
-        "vendor.moveit.arm.scene.clear",
+    n.install_state_verbs()
+    b.set_view(arm_status())
+    verbs = {c["verb"] for c in n.dispatch("robot.get_capabilities", {})["data"]["commands"]}
+    assert verbs == {
+        "robot.heartbeat", "robot.estop", "robot.release_control", "robot.get_capabilities",
+        "vendor.dora_moveit.arm.state.describe", "vendor.dora_moveit.arm.state.get",
     }
-    assert expected_subset.issubset(set(verbs))
+    assert not [v for v in verbs if v.startswith("vendor.moveit.")]  # no 0.1.0 names
 
 
-def test_estop_remains_after_more_calls():
-    n = MoveItArmNode(
-        robot_id="ur5e-test", moveit_bridge=FakeMoveItBridge(), gripper=NoopGripper()
-    )
+def test_no_verb_clears_the_latch():
+    b = FakeArmBridge()
+    n = MoveItArmNode(robot_id="arm-test", arm_bridge=b)
     n.install_common_verbs()
-    n.install_motion_verbs()
-    n.dispatch("robot.estop", {"reason": "test"})
-    blocked = n.dispatch(
-        "vendor.moveit.arm.move_to_joint_state",
-        {"joints": [0.0] * 6, "control_source": "x"},
-    )
-    assert blocked["ok"] is False
-    # Spec §8.1: estop is a latching state. There's no `clear_estop` verb in v1 —
-    # the operator must restart the node. This test documents that intent.
+    n.install_state_verbs()
+    b.set_view(arm_status())
+    n.dispatch("robot.estop", {"reason": "x"})
+    for verb in set(n._verbs) - {"robot.estop"}:
+        n.dispatch(verb, {"control_source": "a"} if verb == "robot.release_control" else {})
+    assert (n.is_estopped, n.estop_reason) == (True, "x")
+    assert b.sent == [("estop", {"reason": "x"})]  # and nothing that would release it
