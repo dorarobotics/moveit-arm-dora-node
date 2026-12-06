@@ -38,6 +38,7 @@ POSES = {"home": HOME, "ready": READY, "safe": HOME}
 MAX_STEP_M = 0.1
 TOOL_MOVE_S = 0.5
 HISTORY = 32
+MAX_DATAGRAM = 4096
 _ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 _TOLERANCES = {
     "setpoint_expiry_s": 0.1, "stop_velocity": 0.05, "still_window_s": 0.2,
@@ -235,6 +236,8 @@ class FakeArmApi:
     # ---- the interface (the application port) ----
 
     def handle_raw(self, raw: bytes) -> dict[str, Any]:
+        if len(raw) > MAX_DATAGRAM:  # nothing is done, not even an estop
+            return self._reply(None, "bad_request", f"datagram longer than {MAX_DATAGRAM} bytes")
         try:
             request = json.loads(raw.decode("utf-8"),
                                  parse_constant=lambda t: (_ for _ in ()).throw(ValueError(t)))
@@ -298,13 +301,19 @@ class FakeArmApi:
         resource = "arm" if cmd in _ARM_CMDS else "gripper"
         if resource in self._runs:
             return self._reply(req, "busy", f"{resource} motion is active")
-        self._seq += 1
-        mid = req.get("motion_id") or req.get("id") or f"m{self._seq}"
-        if mid in self._records:
+        mid = req.get("motion_id") or req.get("id")
+        if mid is None:
+            base = f"m{int(time.time() * 1000) % 10**8}"
+            mid, n = base, 1
+            while mid in self._records:
+                n += 1
+                mid = f"{base}-{n}"
+        elif mid in self._records:
             return self._reply(req, "refused", "duplicate_motion_id")
         refusal = self._arm_motion(req, mid) if resource == "arm" else self._gripper_motion(req, mid)
         if refusal:
             return self._reply(req, "refused", refusal)
+        self._seq += 1  # accepted motions only
         return self._reply(req, "ok", motion_id=mid)
 
     # ---- motions ----

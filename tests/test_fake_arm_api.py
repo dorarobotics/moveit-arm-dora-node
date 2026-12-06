@@ -154,3 +154,45 @@ def test_serves_udp():
         reply = json.loads(s.recvfrom(65536)[0])
         s.close()
     assert reply["ok"] and reply["id"] == "u1" and reply["status"]["robot"] == "fake_arm"
+
+
+def test_default_motion_ids_follow_the_clock(monkeypatch):
+    from moveit_arm_node import fake_arm_api
+
+    monkeypatch.setattr(fake_arm_api.time, "time", lambda: 1796000000.123)
+    fake = FakeArmApi(auto_step=False)
+    first = _send(fake, cmd="move_named", name="home", plan_only=True)["motion_id"]
+    second = _send(fake, cmd="move_named", name="home", plan_only=True)["motion_id"]
+    assert first == f"m{1796000000123 % 10**8}" and second == f"{first}-2"
+    third = _send(fake, cmd="move_named", name="home", plan_only=True)["motion_id"]
+    assert third == f"{first}-3"
+
+
+def test_refused_motion_does_not_use_up_an_id(monkeypatch):
+    from moveit_arm_node import fake_arm_api
+
+    monkeypatch.setattr(fake_arm_api.time, "time", lambda: 1796000000.123)
+    fake = FakeArmApi(auto_step=False)
+    assert _send(fake, cmd="move_named", name="nope")["result"] == "refused"
+    assert _send(fake, cmd="move_named", name="home", plan_only=True)["motion_id"] == \
+        f"m{1796000000123 % 10**8}"
+
+
+def _padded(size: int) -> bytes:
+    base = {"cmd": "estop", "pad": ""}
+    return json.dumps(base).encode().replace(b'""', b'"' + b"x" * (size - len(json.dumps(base))) + b'"')
+
+
+def test_oversize_datagram_is_a_bad_request_with_no_effect():
+    fake = FakeArmApi()
+    raw = _padded(4097)
+    assert len(raw) == 4097
+    assert fake.handle_raw(raw)["result"] == "bad_request"
+    assert not fake.latched and fake.requests == []
+
+
+def test_datagram_of_4096_bytes_is_parsed():
+    fake = FakeArmApi()
+    raw = _padded(4096)
+    assert len(raw) == 4096
+    assert fake.handle_raw(raw)["ok"] and fake.latched
