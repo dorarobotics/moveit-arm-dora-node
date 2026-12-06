@@ -599,3 +599,114 @@ def test_release_control_by_the_holder_stops_its_motion_on_the_app_port(arm):
     (reply,) = fake.by_id("cmd_response")
     assert (reply["request_id"], reply["msg"]) == ("m1", "motion canceled: user")
     assert "release" not in [r["cmd"] for r in arm.requests]
+
+
+# ---- a malformed request or a failing handler never ends the node ----
+
+NOT_AN_OBJECT = ["x", 5, [1, 2], True, None]
+STOP = "vendor.dora_moveit.arm.motion.stop"
+
+
+def _send(rt: MoveItArmRuntime, verb: str, params: Any, request_id: str = "r1") -> Any:
+    """One cmd_request whose params may be any JSON value; its cmd_response."""
+    fake = FakeDoraNode()
+    assert rt.on_event(_cmd_request(verb, params, request_id=request_id), fake) is True
+    (resp,) = fake.by_id("cmd_response")
+    return resp
+
+
+@pytest.mark.parametrize("params", NOT_AN_OBJECT)
+def test_estop_with_params_that_are_not_an_object_still_latches_and_sends_estop(arm, params):
+    rt, node = _runtime(arm.addr, motion=True)
+    resp = _send(rt, "robot.estop", params)
+    assert (resp["ok"], resp["code"], resp["request_id"]) == (True, "0", "r1")
+    assert (node.is_estopped, node.estop_reason) == (True, "unspecified")
+    assert [r["cmd"] for r in arm.requests] == ["estop"]
+    assert arm.latched is True
+
+
+@pytest.mark.parametrize("params", NOT_AN_OBJECT)
+def test_motion_stop_with_params_that_are_not_an_object_still_sends_stop(arm, params):
+    rt, _ = _runtime(arm.addr, motion=True)
+    resp = _send(rt, STOP, params)
+    assert (resp["ok"], resp["code"]) == (True, "0")
+    assert [r["cmd"] for r in arm.requests] == ["stop"]
+
+
+@pytest.mark.parametrize("params", NOT_AN_OBJECT)
+def test_other_verbs_with_params_that_are_not_an_object_are_invalid(arm, params):
+    rt, node = _runtime(arm.addr, motion=True)
+    resp = _send(rt, NAMED, params)
+    assert (resp["ok"], resp["code"], resp["request_id"]) == (False, "INVALID_PARAMS", "r1")
+    assert arm.requests == [] and node._guard.holder is None
+    assert _send(rt, "robot.heartbeat", {})["ok"] is True  # still serving
+
+
+@pytest.mark.parametrize("params", ["x", 5, [1, 2], True, [], 0, False, ""])
+def test_params_that_are_not_an_object_are_named_in_the_refusal(arm, params):
+    rt, _ = _runtime(arm.addr)
+    resp = _send(rt, "robot.heartbeat", params)
+    assert (resp["ok"], resp["code"]) == (False, "INVALID_PARAMS")
+    assert "params" in resp["msg"] and "object" in resp["msg"]
+
+
+def test_null_params_are_no_params(arm):
+    rt, _ = _runtime(arm.addr)
+    assert _send(rt, "robot.heartbeat", None)["ok"] is True
+
+
+def test_a_handler_error_answers_vendor_error_and_the_node_keeps_serving(arm):
+    rt, node = _runtime(arm.addr)
+
+    def broken() -> dict[str, Any]:
+        raise RuntimeError("broken handler")
+
+    node._verbs["robot.get_capabilities"] = broken
+    resp = _send(rt, "robot.get_capabilities", {}, request_id="b1")
+    assert (resp["ok"], resp["code"], resp["request_id"]) == (False, "VENDOR_ERROR", "b1")
+    assert "broken handler" in resp["msg"]
+    assert _send(rt, "robot.heartbeat", {})["ok"] is True
+
+
+def test_an_error_while_sending_a_motion_frees_the_slot(arm):
+    rt, node = _runtime(arm.addr, motion=True)
+    bridge = node._bridge
+    move = bridge.move
+
+    def broken_move(cmd: str, **fields: Any) -> Any:
+        raise RuntimeError("socket gone")
+
+    bridge.move = broken_move  # type: ignore[method-assign]
+    resp = _send(rt, NAMED, {"name": "ready", "control_source": "a"})
+    assert (resp["ok"], resp["code"]) == (False, "VENDOR_ERROR")
+    assert rt._pending == {} and node._motions == {} and node._guard.holder is None
+    bridge.move = move  # type: ignore[method-assign]
+    fake = FakeDoraNode()
+    rt.on_event(_cmd_request(NAMED, {"name": "ready", "control_source": "b"}), fake)
+    assert fake.by_id("cmd_response") == [] and node._guard.holder == "b"  # taken again
+
+
+def test_one_op_whose_outcome_raises_does_not_hold_up_the_others(arm, monkeypatch):
+    rt, node = _runtime(arm.addr, motion=True)
+    fake = FakeDoraNode()
+    rt.on_event(_cmd_request(NAMED, {"name": "ready"}, request_id="arm"), fake)
+    rt.on_event(_cmd_request(GRIPPER_CLOSE, {}, request_id="grip"), fake)
+    (arm_mid,) = [m for m, r in arm.records.items() if r["cmd"] == "move_named"]
+    outcome = node.motion_outcome
+
+    def raising_for_the_arm(motion_id: str) -> Any:
+        if motion_id == arm_mid:
+            raise RuntimeError("unreadable record")
+        return outcome(motion_id)
+
+    node.motion_outcome = raising_for_the_arm  # type: ignore[method-assign]
+    arm.step(10.0)
+    rt.poll_arm_once(fake)  # the arm's op comes first and raises
+    assert [r["request_id"] for r in fake.by_id("cmd_response")] == ["grip"]
+    monkeypatch.setenv("MOTION_REPLY_DEADLINE_S", "0.05")
+    time.sleep(0.06)
+    rt.poll_arm_once(fake)  # and it still reaches its deadline
+    replies = {r["request_id"]: r for r in fake.by_id("cmd_response")}
+    assert sorted(replies) == ["arm", "grip"]
+    assert (replies["arm"]["ok"], replies["arm"]["code"]) == (False, "BRIDGE_TIMEOUT")
+    assert node._motions == {} and rt._pending == {}

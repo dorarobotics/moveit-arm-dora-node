@@ -507,38 +507,53 @@ class MoveItArmNode:
             except ControllerBusy as e:
                 return {"ok": False, "code": "CONTROLLER_BUSY", "msg": str(e)}
             self._motions[resource] = motion  # the slot is taken before the send
-        # The arm_api run seen before the send: should arm_command restart around the send,
-        # motion_outcome asks the new run whether it has the motion before calling it lost.
-        instance = _instance_id(self._view())
-        # Outside the lock: the round trip (and its one resend) can take two client timeouts.
-        reply = self._bridge.move(cmd, motion_id=motion.motion_id, **params)
-        if not reply.ok:
-            if reply.result == UNREACHABLE:
-                # Neither the command nor its resend was answered, yet arm_command may have
-                # taken it (ARM_API.md "Duplicate ids"). A stop naming it acts only while it
-                # is active (and then holds the arm and the gripper); sent after the command,
-                # it also ends one that arm_command accepts late.
-                stop = self._bridge.stop(motion_id=motion.motion_id)
-                logger.warning("%s %s got no acknowledgement; stop for it: %s %s",
-                               cmd, motion.motion_id, stop.result, stop.reason)
-            self._settle(motion.motion_id)
-            return refusal(cmd, reply)
-        # Kept by this node's own motion_id: a resend that got no reply either has none.
-        instance = instance or _instance_id(self._view())  # capabilities read by the send
-        with self._motions_lock:
-            motion.instance_id, motion.record = instance, reply.motion
-            # Heartbeats wait behind this thread during the send, so the deadman may have
-            # latched the node meanwhile (only it can: the verbs run one at a time).
-            latched = self.is_estopped
+        sending = False
+        try:
+            # The arm_api run seen before the send: should arm_command restart around the send,
+            # motion_outcome asks the new run whether it has the motion before calling it lost.
+            instance = _instance_id(self._view())
+            # Outside the lock: the round trip (and its one resend) can take two client timeouts.
+            sending = True
+            reply = self._bridge.move(cmd, motion_id=motion.motion_id, **params)
+            if not reply.ok:
+                if reply.result == UNREACHABLE:
+                    # Neither the command nor its resend was answered, yet arm_command may have
+                    # taken it (ARM_API.md "Duplicate ids"). A stop naming it acts only while it
+                    # is active (and then holds the arm and the gripper); sent after the command,
+                    # it also ends one that arm_command accepts late.
+                    stop = self._bridge.stop(motion_id=motion.motion_id)
+                    logger.warning("%s %s got no acknowledgement; stop for it: %s %s",
+                                   cmd, motion.motion_id, stop.result, stop.reason)
+                self._settle(motion.motion_id)
+                return refusal(cmd, reply)
+            # Kept by this node's own motion_id: a resend that got no reply either has none.
+            instance = instance or _instance_id(self._view())  # capabilities read by the send
+            with self._motions_lock:
+                motion.instance_id, motion.record = instance, reply.motion
+                # Heartbeats wait behind this thread during the send, so the deadman may have
+                # latched the node meanwhile (only it can: the verbs run one at a time).
+                latched = self.is_estopped
+                if latched:
+                    motion.deadman = True
+                else:  # watch the caller while a motion of theirs is unfinished
+                    self._watchdog.heartbeat()  # first: a tick must never see it armed with an old one
+                    self._watchdog.arm()
             if latched:
-                motion.deadman = True
-            else:  # watch the caller while a motion of theirs is unfinished
-                self._watchdog.heartbeat()  # first: a tick must never see it armed with an old one
-                self._watchdog.arm()
-        if latched:
-            stop = self._bridge.stop(motion_id=motion.motion_id)
-            logger.warning("%s %s was acknowledged after the node latched (%s); stop for it: %s %s",
-                           cmd, motion.motion_id, self.estop_reason, stop.result, stop.reason)
+                stop = self._bridge.stop(motion_id=motion.motion_id)
+                logger.warning("%s %s was acknowledged after the node latched (%s); stop for it: %s %s",
+                               cmd, motion.motion_id, self.estop_reason, stop.result, stop.reason)
+        except BaseException:
+            # No reply will be made for this motion: forget it (slot and deadman), and stop it in
+            # case the command went out (a stop naming it acts only while it is active).
+            if sending:
+                try:
+                    stop = self._bridge.stop(motion_id=motion.motion_id)
+                    logger.warning("%s %s failed in the node; stop for it: %s %s",
+                                   cmd, motion.motion_id, stop.result, stop.reason)
+                except Exception:
+                    logger.exception("%s %s: the stop for it failed", cmd, motion.motion_id)
+            self._settle(motion.motion_id)
+            raise
         return {"code": "DEFERRED", "data": {"motion_id": motion.motion_id}}
 
     def _find(self, motion_id: str) -> _Motion | None:
@@ -605,10 +620,12 @@ class MoveItArmNode:
         msg = f"motion {motion_id} did not end within {self.reply_deadline_s():g} s"
         data: dict[str, Any] = {"motion_id": motion_id}
         if self._find(motion_id) is not None:
-            stop = self._bridge.stop()
+            try:
+                stop = self._bridge.stop()
+            finally:  # forgotten even when the stop fails: the next poll answers it at once
+                self._settle(motion_id)
             msg += f"; the node sent stop: {stop.result}"
             data["stop"] = stop.result
-            self._settle(motion_id)
         return {"ok": False, "code": "BRIDGE_TIMEOUT", "msg": msg, "data": data}
 
     def reply_deadline_s(self) -> float:

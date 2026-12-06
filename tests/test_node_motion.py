@@ -500,3 +500,47 @@ def test_reply_deadline(monkeypatch):
     for bad in ("soon", "nan", "-1"):
         monkeypatch.setenv("MOTION_REPLY_DEADLINE_S", bad)
         assert n.reply_deadline_s() == 17.0, bad
+
+
+def test_an_error_during_the_send_frees_the_slot_and_stops_that_motion():
+    n, b = _node()
+
+    def broken_move(cmd: str, **fields: Any) -> ArmReply:
+        b.sent.append((cmd, dict(fields)))  # it may have gone out before the error
+        raise RuntimeError("socket gone")
+
+    b.move = broken_move  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="socket gone"):
+        n.dispatch(NAMED, {"name": "ready", "control_source": "a"})
+    (cmd, fields), stop = b.sent
+    assert cmd == "move_named" and stop == ("stop", {"motion_id": fields["motion_id"]})
+    assert n._motions == {} and n._guard.holder is None and n._watchdog._armed is False
+    del b.move
+    assert _start(n, NAMED, {"name": "home", "control_source": "b"})
+
+
+def test_an_error_after_the_acknowledgement_frees_the_slot_and_stops_that_motion():
+    n, b = _node()
+
+    def broken_arm() -> None:
+        raise RuntimeError("watchdog broken")
+
+    n._watchdog.arm = broken_arm  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="watchdog broken"):
+        n.dispatch(GRIPPER_CLOSE, {"control_source": "a"})
+    (cmd, fields), stop = b.sent
+    assert cmd == "gripper_close" and stop == ("stop", {"motion_id": fields["motion_id"]})
+    assert n._motions == {} and n._guard.holder is None
+
+
+def test_a_failing_stop_after_an_error_still_frees_the_slot():
+    n, b = _node()
+
+    def broken(*_a: Any, **_kw: Any) -> ArmReply:
+        raise RuntimeError("bridge broken")
+
+    b.move = broken  # type: ignore[method-assign]
+    b.stop = broken  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="bridge broken"):
+        n.dispatch(NAMED, {"name": "ready", "control_source": "a"})
+    assert n._motions == {} and n._guard.holder is None

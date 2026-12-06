@@ -75,7 +75,10 @@ has the plan summary (`duration_s`, `points`, `max_joint_change_rad`, `final_joi
 
 The node refuses by itself, sending nothing: params it cannot read (`INVALID_PARAMS`), a latched node
 (`VENDOR_ERROR` "node is estopped: <reason>"), and a slot held by another `control_source` or an unfinished
-motion of the node on the same resource (`CONTROLLER_BUSY`). A motion command that gets no reply is sent
+motion of the node on the same resource (`CONTROLLER_BUSY`). `params` that is not a JSON object is
+`INVALID_PARAMS`, except for `robot.estop` and `motion.stop`, which take it as no params and still act. An
+error inside the node answers `VENDOR_ERROR` and the node goes on serving; a motion it was sending is
+stopped and its slot freed. A motion command that gets no reply is sent
 once more with the same `motion_id`; when that gets none either, the node sends a `stop` naming it, in case
 arm_command took it late, and answers `VENDOR_ERROR` (`unreachable`).
 

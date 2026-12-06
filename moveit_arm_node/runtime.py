@@ -41,7 +41,7 @@ from moveit_arm_node._envelope import (
 )
 from moveit_arm_node.arm_api import DEFAULT_ADDR, ArmApiClient, parse_addr
 from moveit_arm_node.arm_bridge import DoraMoveitArmBridge
-from moveit_arm_node.node import MoveItArmNode
+from moveit_arm_node.node import MOTION_STOP, MoveItArmNode
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +49,8 @@ STATE_PERIOD_S = 0.2  # 5 Hz state stream
 WATCHDOG_PERIOD_S = 0.1  # 10 Hz watchdog tick
 STATUS_PERIOD_S = 0.2  # 5 Hz arm_api status poll
 OPERATOR_PORT = 9988  # arm_api's default operator port (ARM_API_OPERATOR_PORT overrides it)
+# Verbs never refused for their params: params that are not an object are taken as none.
+_NEVER_REFUSED = frozenset({"robot.estop", MOTION_STOP})
 
 
 class DoraNodeLike(Protocol):
@@ -135,12 +137,29 @@ class MoveItArmRuntime:
 
     def handle_request(self, envelope: dict[str, Any]) -> dict[str, Any] | None:
         """The cmd_response to one cmd_request envelope (None: no response to publish now;
-        a motion's response is sent by `poll_arm_once` when the motion has ended)."""
+        a motion's response is sent by `poll_arm_once` when the motion has ended).
+
+        Never raises for a request: params that are not a JSON object are refused
+        (``INVALID_PARAMS``), except by ``robot.estop`` and ``motion.stop``, which take them as
+        none; a handler that fails answers ``VENDOR_ERROR``."""
+        params = envelope.get("params")
+        odd_params = params is not None and not isinstance(params, dict)
         try:
-            req = parse_cmd_request(envelope)
+            req = parse_cmd_request({**envelope, "params": None} if odd_params else envelope)
         except InvalidEnvelope as exc:
             return error_response_for_raw(envelope, "INVALID_PARAMS", str(exc))
-        result = self._node.dispatch(req.verb, req.params)
+        if odd_params:
+            what = type(params).__name__
+            if req.verb not in _NEVER_REFUSED:
+                return _response(req, {"ok": False, "code": "INVALID_PARAMS",
+                                       "msg": f"params must be a JSON object, not {what}"})
+            logger.warning("%s: params is %s, not an object: taken as none", req.verb, what)
+        try:
+            result = self._node.dispatch(req.verb, req.params)
+        except Exception as exc:  # no handler error may end the event loop
+            logger.exception("%s failed", req.verb)
+            return _response(req, {"ok": False, "code": "VENDOR_ERROR",
+                                   "msg": f"{req.verb} failed in the node: {exc!r}"})
         if result.get("code") == "DEFERRED":
             # The node keeps the motion until its outcome is asked for, so a motion that is
             # already final here (or that a poll saw end meanwhile) is still answered.
@@ -193,20 +212,38 @@ class MoveItArmRuntime:
 
     def _resolve_pending(self, dora_node: DoraNodeLike) -> None:
         """Send the cmd_response of every waiting motion that is final, lost, or past the
-        reply deadline (the node then sends stop). Each response is sent once."""
+        reply deadline (the node then sends stop). Each response is sent once.
+
+        Each op is resolved on its own: one that raises is logged and left for the next poll,
+        and the others are answered all the same."""
+        # Held across the lookups and stops on purpose: only the resolver takes this lock, and
+        # it is what keeps two resolvers from answering the same op twice.
         with self._resolve_lock:
             with self._pending_lock:
                 ops = list(self._pending.values())
             for op in ops:
-                result = self._node.motion_outcome(op.motion_id)
-                if (result is None
-                        and time.monotonic() - op.started > self._node.reply_deadline_s()):
-                    result = self._node.abandon_motion(op.motion_id)
+                try:
+                    result = self._outcome(op)
+                except Exception:
+                    logger.exception("motion %s: its reply could not be resolved", op.motion_id)
+                    continue
                 if result is None:
                     continue
                 with self._pending_lock:
                     del self._pending[op.motion_id]
                 _emit(dora_node, "cmd_response", _response(op.request, result))
+
+    def _outcome(self, op: PendingOp) -> dict[str, Any] | None:
+        """The reply for ``op``: its motion's outcome, or BRIDGE_TIMEOUT past the deadline (even
+        when the outcome cannot be read), or None to ask again at the next poll."""
+        result = None
+        try:
+            result = self._node.motion_outcome(op.motion_id)
+        except Exception:
+            logger.exception("motion %s: its outcome could not be read", op.motion_id)
+        if result is None and time.monotonic() - op.started > self._node.reply_deadline_s():
+            result = self._node.abandon_motion(op.motion_id)
+        return result
 
     def _publish_advert(self, dora_node: DoraNodeLike, *, always: bool) -> None:
         # Built under the lock, so a slower thread can never publish an older advert last.
