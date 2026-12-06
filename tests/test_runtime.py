@@ -276,21 +276,6 @@ def test_state_verbs_over_arm_api(arm):
     assert resp["data"]["named_poses"] == ["home", "ready", "safe"]
 
 
-def test_latch_at_the_robot_shows_in_state(arm):
-    rt, node = _runtime(arm.addr)
-    arm.operator("estop")
-    rt.poll_arm_once(FakeDoraNode())
-    fake = FakeDoraNode()
-    rt.publish_state_once(fake)
-    state = fake.by_id("state")[0]
-    assert (state["estopped"], state["estop_reason"]) == (True, "arm_api:operator")
-    arm.operator("release")
-    rt.poll_arm_once(FakeDoraNode())
-    rt.publish_state_once(fake)
-    assert fake.by_id("state")[1]["estopped"] is False
-    assert node.is_estopped is False
-
-
 def test_the_operator_port_silences_the_node(arm):
     arm.operator_port = arm.port  # arm_api reports this port as its operator port
     rt, _ = _runtime(arm.addr)
@@ -532,3 +517,85 @@ def test_status_worker_sends_the_deferred_reply():
     (resp,) = fake.by_id("cmd_response")
     assert (resp["ok"], resp["request_id"]) == (True, "w1")
     assert resp["data"]["motion"]["state"] == "SUCCEEDED"
+
+
+# ---- safety: the deadman, a latch at the robot, release_control ----
+
+
+def test_watchdog_deadman_cancels_the_motion_on_the_app_port(arm):
+    rt, node = _runtime(arm.addr, heartbeat_timeout_ms=20, motion=True)
+    fake = FakeDoraNode()
+    rt.on_event(_cmd_request(NAMED, {"name": "ready", "control_source": "a"}, request_id="d1"),
+                fake)
+    (mid,) = arm.records
+    assert arm.records[mid]["state"] == "ACTIVE"
+
+    def fired() -> bool:  # no heartbeat comes
+        rt.tick_watchdog_once(fake)
+        return bool(fake.by_id("safety_event"))
+
+    assert _wait_for(fired)
+    assert fake.by_id("safety_event") == [
+        {"kind": "heartbeat_timeout", "robot_id": RID, "stop": "ok", "seq": 1}]
+    assert (arm.records[mid]["state"], arm.records[mid]["reason"]) == ("CANCELED", "user")
+    assert arm.latched is False  # a stop, not an e-stop
+    stops = [r for r in arm.requests if r["cmd"] in ("stop", "estop")]
+    assert [(r["cmd"], r.get("motion_id")) for r in stops] == [("stop", None)]
+    assert fake.by_id("cmd_response") == []
+    rt.poll_arm_once(fake)
+    (resp,) = fake.by_id("cmd_response")
+    assert (resp["ok"], resp["code"], resp["request_id"]) == (False, "VENDOR_ERROR", "d1")
+    assert resp["msg"] == "motion canceled: heartbeat_timeout"
+    assert node._guard.holder is None
+    rt.publish_state_once(fake)
+    state = fake.by_id("state")[-1]
+    assert (state["estopped"], state["estop_reason"]) == (True, "heartbeat_timeout")
+    resp = _call(rt, NAMED, {"name": "home"})
+    assert (resp["ok"], resp["code"]) == (False, "VENDOR_ERROR")
+    assert "node is estopped" in resp["msg"]
+
+
+def test_estop_at_the_robot_shows_in_state_and_safety_events(arm):
+    rt, node = _runtime(arm.addr, motion=True)
+    fake = FakeDoraNode()
+    rt.on_event(_cmd_request(NAMED, {"name": "ready"}, request_id="e1"), fake)
+    arm.operator("estop")
+    rt.poll_arm_once(fake)
+    rt.poll_arm_once(fake)
+    rt.publish_state_once(fake)
+    state = fake.by_id("state")[0]
+    assert (state["estopped"], state["estop_reason"]) == (True, "arm_api:operator")
+    assert state["arm_api"]["latched"] is True
+    assert fake.by_id("safety_event") == [{"kind": "estop", "source": "arm_api", "robot_id": RID,
+                                           "reason": "arm_api:operator", "seq": 1}]
+    (resp,) = fake.by_id("cmd_response")
+    assert (resp["request_id"], resp["msg"]) == ("e1", "motion canceled: estop")
+    arm.operator("release")
+    rt.poll_arm_once(fake)
+    rt.publish_state_once(fake)
+    assert fake.by_id("state")[1]["estopped"] is False
+    assert node.is_estopped is False  # the node never latched
+    assert len(fake.by_id("safety_event")) == 1
+    arm.operator("estop")  # a new latch: a new event
+    rt.poll_arm_once(fake)
+    rt.publish_state_once(fake)
+    assert len(fake.by_id("safety_event")) == 2
+    assert "release" not in [r["cmd"] for r in arm.requests]
+
+
+def test_release_control_by_the_holder_stops_its_motion_on_the_app_port(arm):
+    rt, node = _runtime(arm.addr, motion=True)
+    fake = FakeDoraNode()
+    rt.on_event(_cmd_request(NAMED, {"name": "ready", "control_source": "a"}, request_id="m1"),
+                fake)
+    (mid,) = arm.records
+    resp = _call(rt, "robot.release_control", {"control_source": "a"})
+    assert (resp["ok"], resp["code"]) == (True, "0")
+    assert (arm.records[mid]["state"], arm.records[mid]["reason"]) == ("CANCELED", "user")
+    stops = [(r["cmd"], r.get("motion_id")) for r in arm.requests if r["cmd"] == "stop"]
+    assert stops == [("stop", mid)]
+    assert node._guard.holder is None and node._watchdog._armed is False
+    rt.poll_arm_once(fake)
+    (reply,) = fake.by_id("cmd_response")
+    assert (reply["request_id"], reply["msg"]) == ("m1", "motion canceled: user")
+    assert "release" not in [r["cmd"] for r in arm.requests]

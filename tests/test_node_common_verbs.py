@@ -137,11 +137,14 @@ def test_release_control_frees_the_slot_and_never_sends_release():
 
 
 def test_release_control_by_non_holder_is_ok_but_noop():
-    n, _ = _node()
+    n, b = _node()
     n._guard.acquire("caller-a")
+    n._watchdog.arm()
     out = n.dispatch("robot.release_control", {"control_source": "stranger"})
     assert out["ok"] is True  # idempotent; never an error
     assert n._guard.holder == "caller-a"
+    assert n._watchdog._armed is True  # the holder is still watched
+    assert b.sent == []
 
 
 def test_get_capabilities_is_the_generated_advert():
@@ -177,5 +180,5 @@ def test_heartbeat_timeout_latches_the_node():
         n.tick_watchdog()
     assert (n.is_estopped, n.estop_reason) == (True, "heartbeat_timeout")
     assert n.drain_safety_events() == [
-        {"kind": "heartbeat_timeout", "robot_id": "arm-test", "seq": 1}
+        {"kind": "heartbeat_timeout", "robot_id": "arm-test", "stop": "ok", "seq": 1}
     ]

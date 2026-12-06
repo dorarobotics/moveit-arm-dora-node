@@ -18,7 +18,10 @@ handler returns ``{"code": "DEFERRED", "data": {"motion_id": ...}}``, and the ru
 it forgets one only when its reply is made, so a motion that ends before the runtime starts waiting
 for it is still answered.
 
-The node never sends ``release``. Its own latch lasts until the node restarts.
+While a motion of the node is unfinished, the deadman watches ``robot.heartbeat``. When the
+heartbeats lapse, the node latches (``heartbeat_timeout``) and sends arm_api ``stop``, not ``estop``.
+The node never sends ``release``. Its own latch lasts until the node restarts; a latch at the robot
+is shown in the state and reported once as a safety event.
 """
 from __future__ import annotations
 
@@ -76,6 +79,11 @@ def _pick(part: dict[str, Any] | None, keys: tuple[str, ...]) -> dict[str, Any] 
 
 def _arm_api_data(reply: ArmReply) -> dict[str, Any]:
     return {"arm_api_result": reply.result, "arm_api_reason": reply.reason}
+
+
+def _arm_latch(gate: dict[str, Any]) -> str:
+    """How the state and the safety events name a latch of arm_api's gate."""
+    return f"arm_api:{gate.get('latch_reason') or 'estop'}"
 
 
 def _instance_id(view: ArmView) -> str | None:
@@ -259,8 +267,9 @@ class MoveItArmNode:
             on_timeout=self._on_heartbeat_timeout,
         )
         self._safety_events: list[dict[str, Any]] = []
-        # resource ("arm", "gripper") -> its unfinished motion; the guard and the watchdog are
-        # changed under this lock too
+        self._arm_latch_seen = False  # arm_api's gate was seen latched since last seen unlatched
+        # resource ("arm", "gripper") -> its unfinished motion; the guard, the watchdog and the
+        # node's latch are changed under this lock too
         self._motions: dict[str, _Motion] = {}
         self._motions_lock = threading.RLock()
         # Every state and safety envelope carries a `seq` that starts at 1 (a since=0 poll
@@ -335,14 +344,31 @@ class MoveItArmNode:
         """One deadman check (the runtime calls this at 10 Hz)."""
         self._watchdog.tick()
 
+    def _latch(self, reason: str) -> None:
+        """Latch the node until it restarts: no motion verb is sent from now on."""
+        with self._motions_lock:
+            self.estop_reason = reason  # first: whoever sees the latch sees its reason
+            self.is_estopped = True
+            self._watchdog.disarm()
+
     def _on_heartbeat_timeout(self, _t: float) -> None:
-        # Heartbeats lapsed while the watchdog was armed: latch the node so that it accepts
-        # no further motion, and report it on the safety_event stream.
-        logger.warning("heartbeat timeout on %s: latching the node", self.robot_id)
-        self.is_estopped = True
-        self.estop_reason = "heartbeat_timeout"
-        self._watchdog.disarm()
-        self._queue_safety_event({"kind": "heartbeat_timeout", "robot_id": self.robot_id})
+        # Heartbeats lapsed while a motion was unfinished (watchdog worker thread). Not an
+        # e-stop: latch the node and bring the arm and the gripper to rest with a stop.
+        logger.warning("heartbeat timeout on %s: latching the node and sending stop",
+                       self.robot_id)
+        with self._motions_lock:
+            self._latch("heartbeat_timeout")
+            for motion in self._motions.values():  # marked before the stop can end them
+                motion.deadman = True
+        result = None
+        if self._bridge is not None:  # outside the lock: a round trip, and its one resend
+            stop = self._bridge.stop()
+            result = stop.result
+            if not stop.ok:
+                logger.error("heartbeat timeout: arm_api did not take the stop: %s %s",
+                             stop.result, stop.reason)
+        self._queue_safety_event(
+            {"kind": "heartbeat_timeout", "robot_id": self.robot_id, "stop": result})
 
     def _verb_estop(self, /, *, reason: object = None, **unknown: object) -> dict[str, Any]:
         # Never refused for its params: unknown ones are ignored (`self` is positional-only,
@@ -351,9 +377,7 @@ class MoveItArmNode:
         if unknown:
             logger.warning("estop: ignoring unknown params %s", sorted(unknown))
         text = ("" if reason is None else str(reason)) or "unspecified"
-        self.is_estopped = True
-        self.estop_reason = text
-        self._watchdog.disarm()
+        self._latch(text)
         self._queue_safety_event({"kind": "estop", "robot_id": self.robot_id, "reason": text})
         if self._bridge is None:
             return {"ok": True, "code": "0"}
@@ -372,8 +396,26 @@ class MoveItArmNode:
         return {"ok": True, "code": "0"}
 
     def _verb_release_control(self, *, control_source: str = "") -> dict[str, Any]:
-        self._guard.release(control_source)
-        self._watchdog.disarm()
+        # Only the holder releases; anyone else's call changes nothing, and the holder stays
+        # watched. No motion of the holder may run on unwatched: a stop naming it is sent first.
+        with self._motions_lock:
+            if self._guard.holder != control_source:
+                return {"ok": True, "code": "0"}
+            mine = [m.motion_id for r in ("arm", "gripper")
+                    if (m := self._motions.get(r)) is not None and m.holder == control_source]
+        for motion_id in mine:  # outside the lock: a round trip, and its one resend
+            assert self._bridge is not None
+            # It acts only while that motion is active (and then holds the arm and the
+            # gripper); one that has ended answers not_active and nothing is stopped.
+            stop = self._bridge.stop(motion_id=motion_id)
+            level = logging.INFO if stop.result in ("ok", "not_active") else logging.WARNING
+            logger.log(level, "release_control by %r: stop for %s: %s %s",
+                       control_source, motion_id, stop.result, stop.reason)
+            if stop.result != "not_active":
+                break
+        with self._motions_lock:
+            self._guard.release(control_source)
+            self._watchdog.disarm()
         return {"ok": True, "code": "0"}
 
     def capabilities_advert(self) -> dict[str, Any]:
@@ -485,7 +527,18 @@ class MoveItArmNode:
         instance = instance or _instance_id(self._view())  # capabilities read by the send
         with self._motions_lock:
             motion.instance_id, motion.record = instance, reply.motion
-            self._watchdog.arm()  # watch the caller while a motion of theirs is unfinished
+            # Heartbeats wait behind this thread during the send, so the deadman may have
+            # latched the node meanwhile (only it can: the verbs run one at a time).
+            latched = self.is_estopped
+            if latched:
+                motion.deadman = True
+            else:  # watch the caller while a motion of theirs is unfinished
+                self._watchdog.heartbeat()  # first: a tick must never see it armed with an old one
+                self._watchdog.arm()
+        if latched:
+            stop = self._bridge.stop(motion_id=motion.motion_id)
+            logger.warning("%s %s was acknowledged after the node latched (%s); stop for it: %s %s",
+                           cmd, motion.motion_id, self.estop_reason, stop.result, stop.reason)
         return {"code": "DEFERRED", "data": {"motion_id": motion.motion_id}}
 
     def _find(self, motion_id: str) -> _Motion | None:
@@ -591,6 +644,21 @@ class MoveItArmNode:
         """One arm_api status poll (the runtime calls this at 5 Hz)."""
         if self._bridge is not None:
             self._bridge.poll()
+            self.observe_arm()
+
+    def observe_arm(self) -> None:
+        """Report a latch of arm_api's gate that the node did not cause (a person at the robot,
+        the arm's own controller) as one ``estop`` safety event per latch."""
+        view = self._view()
+        gate = (view.part("gate") or {}) if view.connected else {}
+        if gate.get("latched") is False:
+            self._arm_latch_seen = False
+        elif gate.get("latched") is True and not self._arm_latch_seen:
+            self._arm_latch_seen = True
+            # The node sends estop only after latching itself: no node latch, not its estop.
+            if not self.is_estopped:
+                self._queue_safety_event({"kind": "estop", "source": "arm_api",
+                                          "robot_id": self.robot_id, "reason": _arm_latch(gate)})
 
     def _state(self) -> dict[str, Any]:
         """The node's state: arm parts from the latest status while arm_api is connected."""
@@ -604,7 +672,7 @@ class MoveItArmNode:
         gate = part("gate") or {}
         estopped, estop_reason = self.is_estopped, self.estop_reason
         if not estopped and gate.get("latched") is True:
-            estopped, estop_reason = True, f"arm_api:{gate.get('latch_reason') or 'estop'}"
+            estopped, estop_reason = True, _arm_latch(gate)
         return {
             "robot_id": self.robot_id,
             "joint_names": joints.get("names"),
