@@ -72,9 +72,33 @@ def test_estop_sends_at_most_64_characters_of_reason_to_the_arm():
 
 def test_estop_with_a_reason_that_is_not_text_still_estops_the_arm():
     n, b = _node()
-    assert n.dispatch("robot.estop", {"reason": 42})["ok"] is True
-    assert b.sent == [("estop", {"reason": "42"})]
-    assert n.is_estopped is True
+    assert n.dispatch("robot.estop", {"reason": 5})["ok"] is True
+    assert b.sent == [("estop", {"reason": "5"})]
+    assert (n.is_estopped, n.estop_reason) == (True, "5")
+
+
+def test_estop_with_a_null_reason_is_unspecified():
+    n, b = _node()
+    assert n.dispatch("robot.estop", {"reason": None})["ok"] is True
+    assert b.sent == [("estop", {"reason": "unspecified"})]
+
+
+def test_estop_ignores_unknown_params():
+    n, b = _node()
+    out = n.dispatch("robot.estop", {"reason": "x", "extra": 1})
+    assert out == {"ok": True, "code": "0"}
+    assert b.sent == [("estop", {"reason": "x"})]
+    assert (n.is_estopped, n.estop_reason) == (True, "x")
+    assert [e["kind"] for e in n.drain_safety_events()] == ["estop"]
+    n2, b2 = _node()
+    assert n2.dispatch("robot.estop", {"extra": 1, "control_source": "c"})["ok"] is True
+    assert b2.sent == [("estop", {"reason": "unspecified"})] and n2.is_estopped is True
+
+
+def test_other_verbs_still_refuse_unknown_params():
+    n, _ = _node()
+    out = n.dispatch("robot.release_control", {"control_source": "a", "extra": 1})
+    assert (out["ok"], out["code"]) == (False, "INVALID_PARAMS")
 
 
 def test_estop_without_a_bridge_latches_the_node():

@@ -127,7 +127,11 @@ class MoveItArmNode:
         self._watchdog.disarm()
         self._queue_safety_event({"kind": "heartbeat_timeout", "robot_id": self.robot_id})
 
-    def _verb_estop(self, *, reason: object = "unspecified") -> dict[str, Any]:
+    def _verb_estop(self, *, reason: object = None, **unknown: object) -> dict[str, Any]:
+        # Never refused for its params: unknown ones are ignored, a reason that is not text
+        # is turned into text.
+        if unknown:
+            logger.warning("estop: ignoring unknown params %s", sorted(unknown))
         text = "unspecified" if reason is None else str(reason)
         self.is_estopped = True
         self.estop_reason = text
