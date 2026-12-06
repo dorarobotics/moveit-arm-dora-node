@@ -3,16 +3,19 @@ from __future__ import annotations
 
 import ast
 import importlib
+import importlib.util
 import re
+import socket
 import sys
 from pathlib import Path
 from typing import Any
 
+import pytest
 import yaml
 
 import moveit_arm_node
 from moveit_arm_node import declarations
-from moveit_arm_node.arm_api import DEFAULT_ADDR
+from moveit_arm_node.arm_api import DEFAULT_ADDR, ArmApiClient
 from moveit_arm_node.node import MoveItArmNode
 from tests.fakes import FakeArmBridge, arm_capabilities, arm_status
 
@@ -26,8 +29,8 @@ PACKAGE = ROOT / "moveit_arm_node"
 EXAMPLES = ROOT / "examples"
 VERSION = "0.2.0"
 OUTPUTS = ["cmd_response", "capabilities", "state", "safety_event"]
-# arm_api's ports on a robot: 9988 (operator) and 9989 (application). The examples use
-# 19988 / 19989, so that nothing they start can reach an arm that is running.
+# arm_api's default ports on a robot: 9988 (operator) and 9989 (application). The examples
+# use 19988 / 19989 instead.
 DEFAULT_PORT = re.compile(r"(?<!\d)99(88|89)(?!\d)")
 FORBIDDEN_IMPORTS = ("httpx", "mujoco", "numpy")
 _P = "vendor.dora_moveit.arm."
@@ -143,6 +146,42 @@ def test_example_dataflow():
         script = node["args"].split()[-1]
         if script.endswith(".py"):
             assert (EXAMPLES / script).is_file(), script
+
+
+def _launcher(monkeypatch: pytest.MonkeyPatch) -> Any:
+    """examples/fake_arm_api.py, loaded with dora unavailable (any dora import raises)."""
+    monkeypatch.setitem(sys.modules, "dora", None)
+    spec = importlib.util.spec_from_file_location("example_fake_arm_api",
+                                                  EXAMPLES / "fake_arm_api.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_example_launcher_stops_on_a_taken_port(monkeypatch):
+    """A taken port ends the launcher before it imports dora or joins the dataflow."""
+    launcher = _launcher(monkeypatch)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as taken:
+        taken.bind(("127.0.0.1", 0))
+        port = taken.getsockname()[1]
+        monkeypatch.setenv("FAKE_ARM_API_PORT", str(port))
+        monkeypatch.setenv("FAKE_ARM_API_OPERATOR_PORT", "19988")
+        with pytest.raises(SystemExit) as exit_info:
+            launcher.main()  # ImportError instead would mean dora came first
+    assert f"cannot bind 127.0.0.1:{port}" in str(exit_info.value.code)
+
+
+def test_example_launcher_serves_a_free_port(monkeypatch):
+    launcher = _launcher(monkeypatch)
+    monkeypatch.setenv("FAKE_ARM_API_PORT", "0")
+    monkeypatch.setenv("FAKE_ARM_API_OPERATOR_PORT", "19988")
+    fake = launcher.start_fake()
+    try:
+        caps = ArmApiClient(fake.addr).capabilities()
+        assert caps["ports"] == {"operator": 19988, "app": fake.port}
+    finally:
+        fake.stop()
 
 
 def _script() -> list[tuple[str, dict[str, Any]] | None]:

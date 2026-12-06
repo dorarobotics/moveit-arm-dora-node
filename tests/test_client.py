@@ -67,6 +67,10 @@ def test_client_constructs_from_config():
     assert ArmConfig(robot_id="a", arm_api="127.0.0.1:19989").arm_api == "127.0.0.1:19989"
 
 
+def test_client_docstring_points_at_arm_api_client():
+    assert "moveit_arm_node.arm_api.ArmApiClient" in (MoveItArmClient.__doc__ or "")
+
+
 def test_pose_to_dict():
     pose = Pose(position=(0.4, 0.0, 0.3), orientation=(0.0, 0.0, 0.0, 1.0))
     assert pose.to_dict() == {"position": [0.4, 0.0, 0.3], "orientation": [0.0, 0.0, 0.0, 1.0]}

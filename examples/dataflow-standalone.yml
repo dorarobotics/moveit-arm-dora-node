@@ -7,8 +7,9 @@
 # 3 cm, close the gripper, stop, estop, then a motion the node refuses), and printer prints
 # what moveit_arm answers and streams.
 #
-# The ports are 19988 (operator) and 19989 (application), not arm_api's defaults, so that
-# this demo can never reach an arm that is running on the same machine.
+# The ports are 19988 (operator) and 19989 (application): the demo does not use arm_api's
+# default ports. fake_arm_api binds 19989 before it joins the dataflow; when something
+# else already holds that port it exits with an error and the dataflow does not start.
 #
 # On a robot, drop `fake_arm_api`: arm_command runs in the arm's own dataflow (its own
 # dora version) on the same machine, and DORA_MOVEIT_ARM_API names its application port.

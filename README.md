@@ -152,7 +152,7 @@ are null and `arm_api` is `{"connected": false, "error": <why>}`.
 - `{"kind": "estop", "robot_id", "reason"}` on `robot.estop`;
 - `{"kind": "heartbeat_timeout", "robot_id", "stop": <arm_api result of the stop>}` when the deadman fires;
 - `{"kind": "estop", "source": "arm_api", "robot_id", "reason": "arm_api:<latch_reason>"}`, once per latch
-  at the robot that the node did not cause (a person at the robot, the arm's own controller).
+  at the robot (a person at the robot, the arm's own controller), while the node itself is not latched.
 
 ## Configuration (env)
 
@@ -171,9 +171,9 @@ are null and `arm_api` is `{"connected": false, "error": <why>}`.
 **The port is checked.** At start, the node refuses (exits) a host that is not loopback and the operator
 port. Once it reads the capabilities, it also refuses a server that is not arm_api 1.x (`unsupported`), and a
 port that is not the application port of a standalone arm_api: the operator port, a port other than
-`ports.app`, or no application port at all, as in managed mode (`refused_port`). The node then goes silent until
-it restarts: it sends nothing more, not even `stop` or `estop`, every command answers `VENDOR_ERROR` with
-that `arm_api_result`, and `state.arm_api.error` says why.
+`ports.app`, or no application port at all, as in managed mode (`refused_port`). The node then goes silent
+until it restarts: it sends nothing more, not even `stop` or `estop`, every command answers `VENDOR_ERROR`
+with that `arm_api_result`, and `state.arm_api.error` says why.
 
 ## Deadman, stop, estop and release
 
@@ -213,16 +213,22 @@ Limits:
 
 ```bash
 pip install -e .
-dora up
+DORA_ALLOW_SHELL_NODES=true dora up
 dora start examples/dataflow-standalone.yml
 ```
 
+The example's nodes are shell nodes, which the dora daemon runs only when it was started with
+`DORA_ALLOW_SHELL_NODES=true`.
+
 `examples/fake_arm_api.py` stands in for arm_command: a toy arm_api 1.0 server with a four-joint arm and a
 gripper (`moveit_arm_node/fake_arm_api.py`, also used by the tests; `python -m moveit_arm_node.fake_arm_api
---port 19989` runs it alone). The example uses ports 19988 (operator) and 19989 (application), never the
-defaults, so it cannot reach an arm that runs on the same machine. `cmd_driver.py` sends a heartbeat every
-second and plays a short octos script (capabilities, state, home, up 3 cm, close the gripper, stop, estop,
-then a motion that the latched node refuses), and `printer.py` prints what moveit-arm answers and streams.
+--port 19989` runs it alone). The example does not use arm_api's default ports: it uses 19988 (operator)
+and 19989 (application). `fake_arm_api` binds 19989 before it joins the dataflow; when something else
+already holds that port, it exits with an error and the dataflow does not start.
+
+`cmd_driver.py` sends a heartbeat every second and plays a short octos script (capabilities, state, home,
+up 3 cm, close the gripper, stop, estop, then a motion that the latched node refuses), and `printer.py`
+prints what moveit-arm answers and streams.
 
 ## Simulation
 
@@ -235,8 +241,10 @@ dora-moveit-render --package builtin:ref_arm --package builtin:arm_command --wor
 dora run build/ws/flows/ref_sim/ref_sim.gen.yml
 ```
 
-Then start the example dataflow without its `fake_arm_api` node: `moveit_arm` already points at
-`127.0.0.1:19989`. `ref_sim` has no gripper, so the gripper verbs are not advertised and arm_api refuses them
+Then start the example dataflow with its `fake_arm_api` node removed: `moveit_arm` already points at
+`127.0.0.1:19989`. The node must go: arm_command now holds 19989, so `fake_arm_api` would fail to bind it.
+
+`ref_sim` has no gripper, so the gripper verbs are not advertised and arm_api refuses them
 (`no_end_effector`, so `INVALID_PARAMS`). `--adapter ref_fake` (no physics, with a gripper) covers them.
 
 ## Real arm
