@@ -3,6 +3,10 @@
 Skipped unless ``MOVEIT_ARM_SMOKE_API`` (host:port of arm_command's application port) is set.
 ``MOVEIT_ARM_SMOKE_OPERATOR`` (the operator port) lets the test play the person at the robot
 with a raw ``release`` datagram; the node never sends one. See the README, "Smoke test".
+
+It moves an arm and releases its e-stop, so it guards what it talks to: it is skipped when
+either setting names one of arm_api's default ports (9988, 9989), where a real arm may answer,
+and it fails before any motion unless the arm it reaches is dora-moveit's ``ref_arm``.
 """
 from __future__ import annotations
 
@@ -31,8 +35,28 @@ from tests.test_runtime import (
 API = os.environ.get("MOVEIT_ARM_SMOKE_API", "")
 OPERATOR = os.environ.get("MOVEIT_ARM_SMOKE_OPERATOR", "")
 MIN_MOVE_RAD = 0.1  # a pose closer than this is not a motion the deadman can interrupt
+DEFAULT_PORTS = (9988, 9989)  # arm_api's own operator and application ports
+SMOKE_ROBOT = "ref_arm"  # the only arm this test moves
 
-pytestmark = pytest.mark.skipif(not API, reason="MOVEIT_ARM_SMOKE_API is not set")
+
+def default_port_refusal(api: str, operator: str) -> str | None:
+    """Why the smoke test must not run with these settings, or None: a port of arm_api's
+    defaults may be a real arm's. Decided from the text alone; nothing is sent."""
+    ports = (("MOVEIT_ARM_SMOKE_API", api.strip().rpartition(":")[2]),
+             ("MOVEIT_ARM_SMOKE_OPERATOR", operator.strip()))
+    for name, port in ports:
+        if port.isdigit() and int(port) in DEFAULT_PORTS:
+            return (f"{name} names port {int(port)}, one of arm_api's default ports, where a real "
+                    "arm may answer; run the smoke flow on other ports (19988 and 19989)")
+    return None
+
+
+_REFUSAL = default_port_refusal(API, OPERATOR)
+
+pytestmark = [
+    pytest.mark.skipif(not API, reason="MOVEIT_ARM_SMOKE_API is not set"),
+    pytest.mark.skipif(_REFUSAL is not None, reason=_REFUSAL or ""),
+]
 
 
 def _wait(cond: Callable[[], bool], timeout_s: float, step_s: float = 0.1) -> bool:
@@ -107,8 +131,14 @@ class Rig:
         return reply
 
     def connect(self, timeout_s: float = 120.0) -> None:
+        """Wait for arm_api, and fail before any motion unless it serves ``ref_arm``."""
         assert _wait(lambda: (self.pump(), self.node._view().connected)[1], timeout_s, 0.5), (
             f"no arm_api on {API} within {timeout_s:g} s: is the flow running?")
+        robot = (self.node._view().capabilities or {}).get("robot")
+        if robot != SMOKE_ROBOT:
+            pytest.fail(f"arm_api on {API} serves {robot!r}, not {SMOKE_ROBOT!r}: the smoke test "
+                        "moves only dora-moveit's reference arm, so it sends nothing more",
+                        pytrace=False)
 
 
 @pytest.fixture

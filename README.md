@@ -309,7 +309,11 @@ MOVEIT_ARM_SMOKE_API=127.0.0.1:19989 MOVEIT_ARM_SMOKE_OPERATOR=19988 pytest test
 ```
 
 `MOVEIT_ARM_SMOKE_OPERATOR` lets the test play the person at the robot: it sends a raw `release` datagram to the
-operator port to clear an e-stop (the node never does). Without it, that one test is skipped. Repeat with
+operator port to clear an e-stop (the node never does). Without it, that one test is skipped.
+
+The test moves an arm and releases its e-stop, so it guards what it talks to. When either setting names one of
+arm_api's default ports (9988, 9989), where a real arm may answer, the whole module is skipped and says why. Once
+connected, it fails before any motion unless the arm is dora-moveit's `ref_arm`. Repeat with
 `--adapter ref_fake --name thin_smoke_ref_fake` to run the gripper test, which is skipped on ref_sim. Stop the flow
 when done.
 
