@@ -257,7 +257,14 @@ class MoveItArmRuntime:
         except Exception:
             logger.exception("motion %s: its outcome could not be read", op.motion_id)
         if result is None and time.monotonic() - op.started > self._node.reply_deadline_s():
-            result = self._node.abandon_motion(op.motion_id)
+            try:
+                result = self._node.abandon_motion(op.motion_id)
+            except Exception as exc:  # the node has forgotten the motion all the same
+                logger.exception("motion %s: the stop at its reply deadline failed", op.motion_id)
+                result = {"ok": False, "code": "BRIDGE_TIMEOUT",
+                          "msg": f"motion {op.motion_id} did not end within the reply deadline; "
+                                 f"the node's stop failed: {exc!r}",
+                          "data": {"motion_id": op.motion_id}}
         return result
 
     def _publish_advert(self, dora_node: DoraNodeLike, *, always: bool) -> None:

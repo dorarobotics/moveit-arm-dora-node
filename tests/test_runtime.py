@@ -826,3 +826,21 @@ def test_safety_events_from_two_workers_go_out_in_seq_order(arm):
     watchdog_worker.join(2.0)
     assert [(e["seq"], e["reason"]) for e in out.by_id("safety_event")] == [
         (1, "a"), (2, "b"), (3, "c")]
+
+
+def test_the_deadline_answers_bridge_timeout_even_when_its_stop_fails(arm, monkeypatch):
+    monkeypatch.setenv("MOTION_REPLY_DEADLINE_S", "0.05")
+    rt, node = _runtime(arm.addr, motion=True)
+    fake = FakeDoraNode()
+    rt.on_event(_cmd_request(NAMED, {"name": "ready"}, request_id="t1"), fake)
+
+    def broken_stop(**_kw: Any) -> Any:
+        raise RuntimeError("socket gone")
+
+    node._bridge.stop = broken_stop  # type: ignore[method-assign]
+    time.sleep(0.06)
+    rt.poll_arm_once(fake)
+    (resp,) = fake.by_id("cmd_response")
+    assert (resp["ok"], resp["code"], resp["request_id"]) == (False, "BRIDGE_TIMEOUT", "t1")
+    assert "stop failed" in resp["msg"]
+    assert node._motions == {} and node._guard.holder is None and rt._pending == {}
