@@ -216,6 +216,21 @@ def test_role_failure_is_permanent_even_if_the_server_is_fixed(fake):
     assert b.view().error and _cmds(fake) == ["capabilities"]
 
 
+def test_old_capabilities_are_forgotten_as_soon_as_the_instance_changes(fake, odd):
+    b = _odd_bridge(fake, odd)
+    b.poll()
+    assert b.view().capabilities is not None
+    fake.restart()
+    odd[0].drop.add("capabilities")  # the re-read after the restart gets no reply
+    b.poll()
+    assert b.view().capabilities is None and b.view().error
+    fake.operator_port = odd[0].port  # the restarted app reports the client's port as operator
+    r = b.move("move_named", name="home")
+    assert (r.ok, r.result) == (False, REFUSED_PORT)  # role-checked before any motion
+    assert "move_named" not in _cmds(fake)
+    assert _cmds(fake) == ["capabilities", "status", "status", "capabilities", "capabilities"]
+
+
 def test_a_restart_that_fails_the_port_check_drops_the_capabilities(fake):
     b = _bridge(fake)
     b.poll()

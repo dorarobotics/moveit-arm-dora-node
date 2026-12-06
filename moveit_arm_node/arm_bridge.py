@@ -256,9 +256,13 @@ class DoraMoveitArmBridge:
                     return
             status = self._client.status()
             with self._lock:
-                known = (self._caps or {}).get("instance_id")
-            if status.get("instance_id") != known:
-                self._read_capabilities()  # the app restarted: its capabilities may differ
+                restarted = status.get("instance_id") != (self._caps or {}).get("instance_id")
+                if restarted:
+                    # The app restarted: forget the old capabilities at once, so that if the
+                    # re-read fails, no command goes out before the new ones pass the check.
+                    self._caps = None
+            if restarted:
+                self._read_capabilities()
                 if self._silent() is not None:
                     return
         except ArmApiError as exc:
