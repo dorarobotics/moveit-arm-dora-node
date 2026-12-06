@@ -33,7 +33,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 from moveit_arm_node import declarations
 from moveit_arm_node._watchdog import HeartbeatWatchdog
-from moveit_arm_node.arm_bridge import GRIPPER_CMDS, ArmView
+from moveit_arm_node.arm_bridge import GRIPPER_CMDS, UNREACHABLE, ArmView
 from moveit_arm_node.controller_guard import ControllerBusy, ControllerGuard
 
 if TYPE_CHECKING:
@@ -471,6 +471,14 @@ class MoveItArmNode:
         # Outside the lock: the round trip (and its one resend) can take two client timeouts.
         reply = self._bridge.move(cmd, motion_id=motion.motion_id, **params)
         if not reply.ok:
+            if reply.result == UNREACHABLE:
+                # Neither the command nor its resend was answered, yet arm_command may have
+                # taken it (ARM_API.md "Duplicate ids"). A stop naming it acts only while it
+                # is active (and then holds the arm and the gripper); sent after the command,
+                # it also ends one that arm_command accepts late.
+                stop = self._bridge.stop(motion_id=motion.motion_id)
+                logger.warning("%s %s got no acknowledgement; stop for it: %s %s",
+                               cmd, motion.motion_id, stop.result, stop.reason)
             self._settle(motion.motion_id)
             return refusal(cmd, reply)
         # Kept by this node's own motion_id: a resend that got no reply either has none.

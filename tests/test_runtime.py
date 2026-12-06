@@ -3,6 +3,8 @@ served over UDP by FakeArmApi."""
 from __future__ import annotations
 
 import json
+import socket
+import threading
 import time
 from collections.abc import Callable, Iterator
 from typing import Any
@@ -456,6 +458,56 @@ def test_restart_while_a_reply_waits_answers_at_once(arm):
     (resp,) = fake.by_id("cmd_response")
     assert (resp["ok"], resp["code"]) == (False, "VENDOR_ERROR")
     assert "arm_command restarted" in resp["msg"]
+
+
+class _MovesUnanswered:
+    """arm_api through a FakeArmApi that carries out move_named but never answers it."""
+
+    def __init__(self, fake: FakeArmApi) -> None:
+        self.fake = fake
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.settimeout(0.05)
+        self.port = int(self.sock.getsockname()[1])
+        self._run = True
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._thread.start()
+
+    def _serve(self) -> None:
+        while self._run:
+            try:
+                raw, peer = self.sock.recvfrom(65536)
+            except TimeoutError:
+                continue
+            except OSError:
+                return
+            req = json.loads(raw)
+            reply = self.fake.handle(req)
+            if req["cmd"] == "capabilities":
+                reply["capabilities"]["ports"]["app"] = self.port
+            if req["cmd"] != "move_named":
+                self.sock.sendto(json.dumps(reply).encode(), peer)
+
+    def close(self) -> None:
+        self._run = False
+        self._thread.join(timeout=2.0)
+        self.sock.close()
+
+
+def test_lost_acknowledgement_stops_that_motion(arm):
+    deaf = _MovesUnanswered(arm)
+    try:
+        rt, node = _runtime(f"127.0.0.1:{deaf.port}", motion=True)
+        resp = _call(rt, NAMED, {"name": "ready"})
+    finally:
+        deaf.close()
+    assert (resp["ok"], resp["code"]) == (False, "VENDOR_ERROR")
+    assert resp["data"]["arm_api_result"] == "unreachable"
+    (mid,) = arm.records  # the move went through: arm_command started it
+    assert (arm.records[mid]["state"], arm.records[mid]["reason"]) == ("CANCELED", "user")
+    assert [(r["cmd"], r.get("motion_id")) for r in arm.requests] == [
+        ("capabilities", None), ("move_named", mid), ("move_named", mid), ("stop", mid)]
+    assert node._guard.holder is None
 
 
 def test_refused_motion_answers_at_once(arm):

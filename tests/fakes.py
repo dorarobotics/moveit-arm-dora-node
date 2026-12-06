@@ -74,8 +74,8 @@ class FakeArmBridge:
             return ArmReply(ok=False, result="not_found", reason="no such motion in the history")
         return ArmReply(ok=True, result="ok", motion_id=motion_id, motion=record)
 
-    def stop(self) -> ArmReply:
-        self.sent.append(("stop", {}))
+    def stop(self, *, motion_id: str | None = None) -> ArmReply:
+        self.sent.append(("stop", {} if motion_id is None else {"motion_id": motion_id}))
         return self.reply
 
     def estop(self, reason: str) -> ArmReply:

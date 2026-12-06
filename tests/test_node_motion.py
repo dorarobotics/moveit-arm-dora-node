@@ -1,6 +1,7 @@
 """Motion verbs over a FakeArmBridge: params, refusals, the node's slots and the motion's outcome."""
 from __future__ import annotations
 
+import logging
 import time
 from typing import Any
 from unittest.mock import ANY
@@ -216,8 +217,38 @@ def test_refusals_map_to_spec_codes(result, reason, code):
     assert out["data"] == {"arm_api_result": result, "arm_api_reason": reason}
     assert result in out["msg"] and "move_named" in out["msg"]
     assert out == refusal("move_named", b.move_reply)
-    assert len(b.sent) == 1
+    (cmd, fields), *rest = b.sent
+    assert cmd == "move_named"
+    # Only a move that got no answer may still have started: only it is stopped, by its id.
+    assert rest == ([("stop", {"motion_id": fields["motion_id"]})] if result == "unreachable" else [])
     assert n._guard.holder is None and n._watchdog._armed is False
+
+
+def test_lost_ack_stops_that_motion_and_frees_the_slot(caplog):
+    for verb, params, cmd in ((NAMED, {"name": "ready", "control_source": "a"}, "move_named"),
+                              (GRIPPER_CLOSE, {"control_source": "a"}, "gripper_close")):
+        n, b = _node()
+        b.move_reply = ArmReply.unreachable(f"no reply from arm_api within 1 s ({cmd})")
+        b.reply = ArmReply(ok=False, result="not_active", reason="no active motion has this id")
+        with caplog.at_level(logging.WARNING, logger="moveit_arm_node.node"):
+            out = n.dispatch(verb, params)
+        assert (out["ok"], out["code"]) == (False, "VENDOR_ERROR")
+        assert out["data"] == {"arm_api_result": "unreachable",
+                               "arm_api_reason": b.move_reply.reason}
+        (sent_cmd, fields), stop = b.sent
+        mid = fields["motion_id"]
+        assert sent_cmd == cmd and stop == ("stop", {"motion_id": mid})
+        assert n._guard.holder is None and n._watchdog._armed is False
+        assert any(r.levelno == logging.WARNING and mid in r.getMessage()
+                   and "not_active" in r.getMessage() and "no active motion" in r.getMessage()
+                   for r in caplog.records)
+        caplog.clear()
+    n, b = _node()  # the stop gets no answer either: answered all the same
+    b.move_reply = ArmReply.unreachable("no reply")
+    b.reply = ArmReply.unreachable("no reply")
+    out = n.dispatch(NAMED, {"name": "ready"})
+    assert out["data"] == {"arm_api_result": "unreachable", "arm_api_reason": "no reply"}
+    assert [c for c, _ in b.sent] == ["move_named", "stop"] and n._guard.holder is None
 
 
 def test_core_busy_maps_to_controller_busy():

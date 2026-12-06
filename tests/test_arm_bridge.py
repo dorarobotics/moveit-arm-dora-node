@@ -307,6 +307,43 @@ def test_stop_and_estop_retried_once_when_unreachable(fake, odd):
     assert fake.latched
 
 
+def test_stop_names_a_motion_only_when_given_one(fake):
+    b = _bridge(fake)
+    assert b.move("move_named", name="ready", motion_id="m1").ok
+    assert b.stop(motion_id="x").result == "not_active"
+    assert fake.records["m1"]["state"] == "ACTIVE"
+    assert b.stop(motion_id="m1").ok
+    assert (fake.records["m1"]["state"], fake.records["m1"]["reason"]) == ("CANCELED", "user")
+    assert b.stop().ok
+    stops = [q for q in fake.requests if q["cmd"] == "stop"]
+    assert [q.get("motion_id") for q in stops] == ["x", "m1", None]
+    assert "motion_id" not in stops[2]  # a bare stop: no field at all, not null
+
+
+def test_stop_naming_an_active_motion_holds_arm_and_gripper(fake):
+    # arm_api's stop with a motion_id is a guard, not a per-motion stop: while that motion is
+    # active, every active motion ends.
+    b = _bridge(fake)
+    assert b.move("move_named", name="ready", motion_id="m1").ok
+    assert b.move("gripper_close", motion_id="g1").ok
+    assert b.stop(motion_id="m1").ok
+    assert [fake.records[m]["state"] for m in ("m1", "g1")] == ["CANCELED", "CANCELED"]
+
+
+def test_stop_with_a_motion_id_is_retried_with_it(fake, odd):
+    b = _odd_bridge(fake, odd, "stop")
+    b.stop(motion_id="m1")
+    assert [q.get("motion_id") for q in fake.requests if q["cmd"] == "stop"] == ["m1", "m1"]
+
+
+def test_silent_bridge_sends_no_stop_for_a_motion(fake):
+    fake.operator_port = fake.port
+    b = _bridge(fake)
+    b.poll()
+    assert b.stop(motion_id="m1").result == REFUSED_PORT
+    assert _cmds(fake) == ["capabilities"]
+
+
 def test_stop_unreachable_gives_unreachable(fake):
     b = _bridge(fake)
     b.poll()
