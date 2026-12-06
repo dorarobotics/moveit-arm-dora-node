@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import threading
 import time
@@ -53,6 +54,9 @@ STATE_PERIOD_S = 0.2  # 5 Hz state stream
 WATCHDOG_PERIOD_S = 0.1  # 10 Hz watchdog tick
 STATUS_PERIOD_S = 0.2  # 5 Hz arm_api status poll
 OPERATOR_PORT = 9988  # arm_api's default operator port (ARM_API_OPERATOR_PORT overrides it)
+# A verb can wait for up to four reply timeouts on the event thread (a move, its resend, a stop
+# naming it and that stop's resend): longer ones would hold heartbeats back for too long.
+MAX_ARM_API_TIMEOUT_S = 10.0
 # Verbs never refused for their params: params that are not an object are taken as none.
 _NEVER_REFUSED = frozenset({"robot.estop", MOTION_STOP})
 
@@ -343,11 +347,39 @@ class MoveItArmRuntime:
                 logger.exception("arm_api status poll failed")
 
 
+def _env_int(name: str, default: int, low: int, high: int | None, what: str) -> int:
+    """An integer setting in ``low..high``; SystemExit naming it otherwise."""
+    text = os.environ.get(name, str(default))
+    try:
+        value: int | None = int(text)
+    except ValueError:
+        value = None
+    if value is None or value < low or (high is not None and value > high):
+        raise SystemExit(f"{name} must be {what}, got {text!r}")
+    return value
+
+
+def _env_timeout_s() -> float:
+    name = "DORA_MOVEIT_ARM_API_TIMEOUT_S"
+    text = os.environ.get(name, "1.0")
+    try:
+        value = float(text)
+    except ValueError:
+        value = math.nan
+    if not (math.isfinite(value) and 0.0 < value <= MAX_ARM_API_TIMEOUT_S):
+        raise SystemExit(f"{name} must be a number of seconds, more than 0 and at most "
+                         f"{MAX_ARM_API_TIMEOUT_S:g}, got {text!r}")
+    return value
+
+
 def build_node_from_env() -> MoveItArmNode:
     """Construct + fully install a MoveItArmNode (talking to arm_api) from env.
 
-    Refuses to start (SystemExit) on an address that is not loopback or that is arm_api's
-    operator port. Opens no socket: arm_api is first contacted by the status poll.
+    Refuses to start (SystemExit, naming the setting) on an address that is not IPv4 loopback
+    or that is arm_api's operator port, and on any setting out of range: an operator port that
+    is not 1..65535, a reply timeout that is not more than 0 and at most 10 s, a heartbeat
+    timeout that is not an integer >= 0. Opens no socket: arm_api is first contacted by the
+    status poll.
     """
     robot_id = os.environ.get("ROBOT_ID")
     if not robot_id:
@@ -357,18 +389,22 @@ def build_node_from_env() -> MoveItArmNode:
         _host, port = parse_addr(addr)
     except ValueError as exc:
         raise SystemExit(f"DORA_MOVEIT_ARM_API: {exc}") from None
-    operator_port = int(os.environ.get("ARM_API_OPERATOR_PORT", str(OPERATOR_PORT)))
+    operator_port = _env_int("ARM_API_OPERATOR_PORT", OPERATOR_PORT, 1, 65535,
+                             "a port number, 1..65535")
     if port == operator_port:
         raise SystemExit(
             f"DORA_MOVEIT_ARM_API: port {port} is arm_api's operator port; "
             "this node talks only to the application port"
         )
-    client = ArmApiClient(
-        addr, timeout_s=float(os.environ.get("DORA_MOVEIT_ARM_API_TIMEOUT_S", "1.0"))
-    )
+    timeout_s = _env_timeout_s()
+    heartbeat_timeout_ms = _env_int("HEARTBEAT_TIMEOUT_MS", 1000, 0, None,
+                                    "an integer number of milliseconds >= 0 (0: no deadman)")
+    if heartbeat_timeout_ms == 0:
+        logger.warning("HEARTBEAT_TIMEOUT_MS=0: deadman disabled; simulation only")
+    client = ArmApiClient(addr, timeout_s=timeout_s)
     node = MoveItArmNode(
         robot_id=robot_id,
-        heartbeat_timeout_ms=int(os.environ.get("HEARTBEAT_TIMEOUT_MS", "1000")),
+        heartbeat_timeout_ms=heartbeat_timeout_ms,
         arm_bridge=DoraMoveitArmBridge(client),
     )
     node.install_common_verbs()

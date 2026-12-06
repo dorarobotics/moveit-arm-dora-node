@@ -34,16 +34,18 @@ class ArmApiError(RuntimeError):
 
 
 def parse_addr(text: str) -> tuple[str, int]:
-    """``"host:port"`` -> ``(host, port)``. The host must be loopback, the port 1..65535."""
+    """``"host:port"`` -> ``(host, port)``. The host must be IPv4 loopback (127.0.0.0/8) or
+    ``localhost``, since the client's socket is IPv4; the port 1..65535."""
     host, sep, port = text.strip().rpartition(":")
     if not sep or not host or not port.isdigit() or not 0 < int(port) < 65536:
         raise ValueError(f"expected host:port, got {text!r}")
     try:
-        loopback = host == "localhost" or ipaddress.ip_address(host).is_loopback
+        loopback = host == "localhost" or ipaddress.IPv4Address(host).is_loopback
     except ValueError:
         loopback = False
     if not loopback:
-        raise ValueError(f"arm_api is a loopback interface; {host!r} is not a loopback host")
+        raise ValueError(f"arm_api is a loopback interface reached over IPv4; {host!r} is not "
+                         "an IPv4 loopback host (127.x.x.x or localhost)")
     return host, int(port)
 
 

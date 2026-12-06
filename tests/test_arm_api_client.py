@@ -50,6 +50,16 @@ def test_parse_addr():
             parse_addr(bad)
 
 
+def test_parse_addr_takes_only_ipv4_loopback_or_localhost():
+    # The client's socket is IPv4: an IPv6 loopback would pass a loopback check, then never connect.
+    assert parse_addr("127.0.0.2:19989") == ("127.0.0.2", 19989)
+    assert parse_addr("127.255.255.254:19989") == ("127.255.255.254", 19989)
+    for bad in ("::1:19989", "[::1]:19989", "::ffff:127.0.0.1:19989", "0.0.0.0:19989",
+                "example.com:19989", "localhost.example.com:19989"):
+        with pytest.raises(ValueError, match="loopback"):
+            parse_addr(bad)
+
+
 def test_client_attributes(fake):
     c = ArmApiClient(fake.addr)
     assert (c.host, c.port, c.addr) == ("127.0.0.1", fake.port, fake.addr)

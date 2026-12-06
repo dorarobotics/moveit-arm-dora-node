@@ -162,19 +162,21 @@ are null and `arm_api` is `{"connected": false, "error": <why>}`.
 | Variable | Default | |
 |---|---|---|
 | `ROBOT_ID` | required | the SPEC target id |
-| `DORA_MOVEIT_ARM_API` | `127.0.0.1:9989` | arm_command's application port; loopback hosts only (the node runs on the robot's computer) |
-| `DORA_MOVEIT_ARM_API_TIMEOUT_S` | `1.0` | reply timeout per request |
-| `ARM_API_OPERATOR_PORT` | `9988` | arm_api's operator port: the node refuses to start when `DORA_MOVEIT_ARM_API` names it |
-| `HEARTBEAT_TIMEOUT_MS` | `1000` | the deadman; `0` disables it (simulation only) |
+| `DORA_MOVEIT_ARM_API` | `127.0.0.1:9989` | arm_command's application port; IPv4 loopback hosts only, `127.x.x.x` or `localhost` (the node runs on the robot's computer) |
+| `DORA_MOVEIT_ARM_API_TIMEOUT_S` | `1.0` | reply timeout per request, in seconds: more than 0, at most 10 |
+| `ARM_API_OPERATOR_PORT` | `9988` | arm_api's operator port, 1..65535: the node refuses to start when `DORA_MOVEIT_ARM_API` names it |
+| `HEARTBEAT_TIMEOUT_MS` | `1000` | the deadman, an integer number of milliseconds >= 0; `0` disables it (simulation only; the node logs a warning) |
 | `MOTION_REPLY_DEADLINE_S` | arm_api's `limits.motion_timeout_s` + 5 | how long a motion verb's reply may wait before the node sends `stop` and answers `BRIDGE_TIMEOUT` |
 | `LOG_LEVEL` | `INFO` | |
 
 `plugin.yaml`'s `heartbeat_timeout_ms` and `dora_moveit_arm_api` are the same settings.
 
-**The port is checked.** At start, the node refuses (exits) a host that is not loopback and the operator
-port. Once it reads the capabilities, it also refuses a server that is not arm_api 1.x (`unsupported`), and a
-port that is not the application port of a standalone arm_api: the operator port, a port other than
-`ports.app`, or no application port at all, as in managed mode (`refused_port`). The node then goes silent
+**The settings and the port are checked.** At start, the node refuses (exits with a message naming the
+setting) a host that is not IPv4 loopback, the operator port, and an `ARM_API_OPERATOR_PORT`,
+`DORA_MOVEIT_ARM_API_TIMEOUT_S` or `HEARTBEAT_TIMEOUT_MS` out of its range. Once it reads the capabilities,
+it also refuses a server that is not arm_api 1.x (`unsupported`), and a port that is not the application
+port of a standalone arm_api: the operator port, a port other than `ports.app`, or no application port at
+all, as in managed mode (`refused_port`). The node then goes silent
 until it restarts: it sends nothing more, not even `stop` or `estop`, every command answers `VENDOR_ERROR`
 with that `arm_api_result`, and `state.arm_api.error` says why.
 
