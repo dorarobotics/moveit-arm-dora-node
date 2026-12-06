@@ -30,6 +30,7 @@ from tests.test_runtime import (
 
 API = os.environ.get("MOVEIT_ARM_SMOKE_API", "")
 OPERATOR = os.environ.get("MOVEIT_ARM_SMOKE_OPERATOR", "")
+MIN_MOVE_RAD = 0.1  # a pose closer than this is not a motion the deadman can interrupt
 
 pytestmark = pytest.mark.skipif(not API, reason="MOVEIT_ARM_SMOKE_API is not set")
 
@@ -128,17 +129,23 @@ def test_connects_and_advertises(rig: Rig) -> None:
     assert rig.node._view().connected
 
 
-def test_named_move_succeeds(rig: Rig) -> None:
+def _farthest_pose(rig: Rig) -> tuple[str, float]:
+    """The named pose farthest from the arm's current joints, and how far (rad): dry runs,
+    whose plans say how far each pose is from here."""
     caps = rig.node._view().capabilities
     assert caps is not None
-    names = caps["chains"][0]["named_poses"]
-    farthest, best = names[0], -1.0
-    for name in names:  # dry runs: the plan says how far each pose is from here
+    best_name, best = "", -1.0
+    for name in caps["chains"][0]["named_poses"]:
         resp = rig.call(NAMED, {"name": name, "dry_run": True}, 20.0)
         assert resp["ok"] is True, resp
         change = float(resp["data"]["motion"]["plan"]["max_joint_change_rad"])
         if change > best:
-            farthest, best = name, change
+            best_name, best = name, change
+    return best_name, best
+
+
+def test_named_move_succeeds(rig: Rig) -> None:
+    farthest, _ = _farthest_pose(rig)
     resp = rig.call(NAMED, {"name": farthest}, 40.0)
     assert resp["ok"] is True, resp
     assert resp["data"]["motion"]["state"] == "SUCCEEDED"
@@ -154,22 +161,26 @@ def test_dry_run_relative_does_not_move(rig: Rig) -> None:
 def test_deadman_stops_a_move() -> None:
     r = Rig(heartbeat_timeout_ms=300)
     r.connect()
-    names = (r.node._view().capabilities or {})["chains"][0]["named_poses"]
-    rid = r.send(NAMED, {"name": names[-1], "control_source": "smoke"})
+    target, distance = _farthest_pose(r)  # independent of where an earlier test left the arm
+    if distance < MIN_MOVE_RAD:
+        pytest.skip(f"every named pose is within {MIN_MOVE_RAD} rad of the arm: no real motion to stop")
+    rid = r.send(NAMED, {"name": target, "control_source": "smoke"})
     assert _wait(lambda: (r.pump(), r.reply(rid) is not None)[1], 40.0, 0.05)
     resp = r.reply(rid)
     assert resp is not None
-    if resp["ok"]:
-        pytest.skip("the move finished before the deadman could fire (already at that pose)")
+    assert resp["ok"] is False, "the move finished before the deadman fired"
     assert resp["data"]["motion"]["state"] == "CANCELED"
     assert "heartbeat_timeout" in resp["msg"]
 
 
 @pytest.mark.skipif(not OPERATOR, reason="MOVEIT_ARM_SMOKE_OPERATOR is not set")
 def test_estop_then_operator_release(rig: Rig) -> None:
-    assert rig.call("robot.estop", {"reason": "smoke"})["ok"] is True
-    assert _wait(lambda: _gate_latched(rig), 10.0)
-    assert _release_at_the_robot().get("ok") is True
+    try:
+        assert rig.call("robot.estop", {"reason": "smoke"})["ok"] is True
+        assert _wait(lambda: _gate_latched(rig), 10.0)
+    finally:  # always clear the latch, so a failed assertion leaves the flow usable
+        released = _release_at_the_robot()
+    assert released.get("ok") is True
     assert _wait(lambda: not _gate_latched(rig) and (rig.node._view().part("gate") or {}).get(
         "latched") is False, 10.0)
     out = FakeDoraNode()
