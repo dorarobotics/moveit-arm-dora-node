@@ -21,5 +21,5 @@ class InProcessAdapter:
     def __init__(self, node: MoveItArmNode) -> None:
         self._runtime = MoveItArmRuntime(node)
 
-    def send(self, envelope: dict[str, Any]) -> dict[str, Any]:
+    def send(self, envelope: dict[str, Any]) -> dict[str, Any] | None:
         return self._runtime.handle_request(envelope)

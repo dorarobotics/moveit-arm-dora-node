@@ -1,24 +1,41 @@
-# Mode B: pure-dora standalone dataflow for the moveit-arm vendor node.
+# Mode B: pure-dora standalone dataflow for moveit-arm-dora-node.
 #
-# cmd_driver emits a robot.heartbeat envelope every 2 s (driven by a dora timer);
-# the vendor node responds; printer echoes capabilities, state, safety_event, and
-# cmd_response.
+# Demonstrates moveit_arm in isolation: `fake_arm_api` stands in for dora-moveit's
+# arm_command (a toy arm_api 1.0 server: a four-joint arm with a gripper, its application
+# port on 127.0.0.1:19989) so the dataflow boots without an arm. cmd_driver sends a
+# heartbeat every second plus one step of a short script (capabilities, state, home, up
+# 3 cm, close the gripper, stop, estop, then a motion the node refuses), and printer prints
+# what moveit_arm answers and streams.
+#
+# The ports are 19988 (operator) and 19989 (application): the demo does not use arm_api's
+# default ports. fake_arm_api binds 19989 before it joins the dataflow; when something
+# else already holds that port it exits with an error and the dataflow does not start.
+#
+# On a robot, drop `fake_arm_api`: arm_command runs in the arm's own dataflow (its own
+# dora version) on the same machine, and DORA_MOVEIT_ARM_API names its application port.
 #
 # dora runs each node with its working directory set to THIS file's directory
 # (examples/), so the script args are bare filenames. Shell nodes require the
-# daemon to be started with DORA_ALLOW_SHELL_NODES=true. Running for real also
-# needs the planning backend: `pip install -e ".[runtime]"` (dora-moveit2) and a
-# ROBOT_CONFIG_MODULE the backend recognizes.
+# daemon to be started with DORA_ALLOW_SHELL_NODES=true.
 
 nodes:
+  - id: fake_arm_api
+    path: shell
+    args: python fake_arm_api.py
+    env:
+      FAKE_ARM_API_PORT: "19989"
+      FAKE_ARM_API_OPERATOR_PORT: "19988"
+    inputs:
+      tick: dora/timer/millis/1000
+
   - id: moveit_arm
     path: shell
     args: python -m moveit_arm_node
     env:
-      ROBOT_ID: ur5e-demo
-      ROBOT_CONFIG_MODULE: ur5e
-      GRIPPER_DRIVER: noop
-      HEARTBEAT_TIMEOUT_MS: "1000"
+      ROBOT_ID: arm-demo
+      DORA_MOVEIT_ARM_API: "127.0.0.1:19989"
+      ARM_API_OPERATOR_PORT: "19988"
+      HEARTBEAT_TIMEOUT_MS: "3000"
     inputs:
       cmd_request: cmd_driver/cmd_request
     outputs:
@@ -30,8 +47,10 @@ nodes:
   - id: cmd_driver
     path: shell
     args: python cmd_driver.py
+    env:
+      TARGET: arm-demo
     inputs:
-      tick: dora/timer/millis/2000
+      tick: dora/timer/millis/1000
     outputs:
       - cmd_request
 
